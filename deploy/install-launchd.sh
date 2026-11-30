@@ -74,6 +74,9 @@ default = "scheduled"
 [model_footprint_mb]           # provisional, unvalidated — P3 gate finalizes (D13)
 "qwen3-next-80b-a3b-thinking" = 48000
 "qwen3.6-27b-mlx" = 31500
+
+[model_kv_bytes_per_token]     # per sequence, used only without architecture metadata
+# "org/model" = 40960
 TOML
 fi
 

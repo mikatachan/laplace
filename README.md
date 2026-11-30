@@ -235,6 +235,23 @@ file_cache_reclaim_margin = 0.05
   token per sequence, i.e. 32768 MiB at 131072 context), which can hold loads in
   the queue; the log names it `kv=no-architecture`.
 
+### Per-model KV fallback
+
+For a model without readable architecture metadata, configure a positive integer
+number of bytes per token per sequence:
+
+```toml
+[model_kv_bytes_per_token]
+"org/model" = 40960
+```
+
+The value replaces the 256 KiB fallback only when architecture metadata is
+unavailable; a readable `config.json` takes precedence. The log marks this as
+`kv=bytes-per-token-override`. It is per sequence to match the existing KV
+calculation: laplace multiplies it by context length and `[model_parallel]`, or
+by four when parallel is unconfigured. Include a suitable safety margin in the
+configured value.
+
 If the cost does not fit, idle models are evicted when their weights would
 cover the shortfall. Freed memory is measured with `vm_stat`, not inferred
 from file size. Otherwise the request waits for `admit_timeout_s` and then

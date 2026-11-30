@@ -33,6 +33,7 @@ def build_components(
         load_grace_s=config.load_grace_s,
         footprint_overrides=dict(config.model_footprint_mb) or None,
         parallel_overrides=dict(config.model_parallel) or None,
+        kv_bytes_per_token_overrides=dict(config.model_kv_bytes_per_token) or None,
     )
     reaper = Reaper(adapter, keep_loaded=set(config.keep_loaded))
     broker = ContentionBroker(
