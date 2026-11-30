@@ -121,6 +121,7 @@ async def _on_startup(app: web.Application) -> None:
             set(config.model_context)
             | set(config.model_footprint_mb)
             | set(config.model_parallel)
+            | set(config.model_kv_bytes_per_token)
         )
         if not await adapter.validate_model_ids(model_ids):
             # Boot raced LM Studio startup: the catalog was unreachable, so

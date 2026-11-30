@@ -130,6 +130,15 @@ def test_bad_parallel_rejected():
         LaplacedConfig.from_dict({"model_parallel": {"m": 0}})
 
 
+@pytest.mark.parametrize("value", [0, -1, "40960", 1.5, True])
+def test_bad_kv_override_rejected_on_toml_load(tmp_path, value):
+    path = tmp_path / "config.toml"
+    import json
+    path.write_text(f'[model_kv_bytes_per_token]\nm = {json.dumps(value)}\n')
+    with pytest.raises(ValueError, match=r"\[model_kv_bytes_per_token\].*must be"):
+        LaplacedConfig.from_toml_file(str(path))
+
+
 def test_missing_context_ids_lists_gaps():
     config = LaplacedConfig.from_dict({"model_context": {"a": 4096, "b": 8192}})
     assert missing_context_ids(["a", "b", "c", "d"], config) == ["c", "d"]

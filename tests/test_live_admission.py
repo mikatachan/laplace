@@ -384,6 +384,39 @@ async def test_lmstudio_load_cost_reads_catalog_size_and_config(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_kv_override_only_replaces_missing_architecture(tmp_path):
+    from laplace_serve.config import LaplacedConfig
+    from laplace_serve.__main__ import build_components
+
+    model_dir = tmp_path / "arch"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps(QWEN36_27B))
+    catalog = [
+        {"modelKey": key, "path": path, "sizeBytes": 80 * _MIB}
+        for key, path in [("org/listed", "missing"), ("org/unlisted", "missing"), ("org/arch", "arch")]
+    ]
+
+    async def fake_run(args, timeout):
+        assert args == ["ls", "--json"]
+        return 0, json.dumps(catalog), ""
+
+    common = {"model_parallel": {"org/listed": 2, "org/unlisted": 2, "org/arch": 2}}
+    baseline, _, _ = build_components(LaplacedConfig.from_dict(common))
+    configured, _, _ = build_components(LaplacedConfig.from_dict({
+        **common, "model_kv_bytes_per_token": {"org/listed": 40960, "org/arch": 1}
+    }))
+    for adapter in (baseline, configured):
+        adapter._models_dir = str(tmp_path)
+        adapter._run = fake_run
+
+    listed = await configured.load_cost("org/listed:2", 8192)
+    assert listed.kv_mb == 640
+    assert listed.estimate == ("kv=bytes-per-token-override",)
+    assert await configured.load_cost("org/unlisted", 8192) == await baseline.load_cost("org/unlisted", 8192)
+    assert await configured.load_cost("org/arch", 8192) == await baseline.load_cost("org/arch", 8192)
+
+
+@pytest.mark.asyncio
 async def test_lmstudio_load_cost_resolves_hub_variant_directory(tmp_path):
     # Reproduces `lms ls --json` for gemma-4-26b: path and indexedModelIdentifier
     # are the hub id; the files live under the variant's real directory.

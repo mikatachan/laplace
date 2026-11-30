@@ -55,6 +55,7 @@ class LMStudioAdapter:
         load_grace_s: float = 90.0,
         parallel_overrides: dict[str, int] | None = None,
         models_dir: str | None = None,
+        kv_bytes_per_token_overrides: dict[str, int] | None = None,
     ):
         self._explicit_cli = lms_cli
         self._lms_cli = self._expand_home(lms_cli or _DEFAULT_LMS_CLI)
@@ -63,6 +64,7 @@ class LMStudioAdapter:
         self._load_grace_s = load_grace_s
         self._footprint_overrides = self._normalize_overrides(footprint_overrides)
         self._parallel_overrides = self._normalize_overrides(parallel_overrides)
+        self._kv_bytes_per_token_overrides = self._normalize_overrides(kv_bytes_per_token_overrides)
         self._footprint_cache: dict[str, int | None] = {}
         self._models_dir = self._expand_home(models_dir or _DEFAULT_MODELS_DIR)
         self._catalog_entries: dict[str, dict] = {}
@@ -209,8 +211,13 @@ class LMStudioAdapter:
         else:
             specs = await self._kv_specs(base, entry)
             if specs is None:
-                per_sequence = _FALLBACK_KV_BYTES_PER_TOKEN * context_length
-                estimate.append("kv=no-architecture")
+                kv_override = self._kv_bytes_per_token_overrides.get(base)
+                if kv_override is None:
+                    per_sequence = _FALLBACK_KV_BYTES_PER_TOKEN * context_length
+                    estimate.append("kv=no-architecture")
+                else:
+                    per_sequence = kv_override * context_length
+                    estimate.append("kv=bytes-per-token-override")
             else:
                 per_sequence = kv_cache_bytes(specs, context_length)
             kv_mb = math.ceil(per_sequence * parallel / _MIB)

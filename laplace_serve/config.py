@@ -114,6 +114,7 @@ class LaplacedConfig:
     model_context: Mapping[str, int] = field(default_factory=dict)
     model_footprint_mb: Mapping[str, int] = field(default_factory=dict)
     model_parallel: Mapping[str, int] = field(default_factory=dict)
+    model_kv_bytes_per_token: Mapping[str, int] = field(default_factory=dict)
     backends: Mapping[str, RemoteBackendConfig] = field(default_factory=dict)
     placement: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     inflight: InflightConfig = field(default_factory=InflightConfig)
@@ -148,6 +149,7 @@ class LaplacedConfig:
             set(self.model_context)
             | set(self.model_footprint_mb)
             | set(self.model_parallel)
+            | set(self.model_kv_bytes_per_token)
         )
         if model_id in configured:
             return model_id
@@ -238,6 +240,9 @@ class LaplacedConfig:
         model_parallel = _coerce_int_map(
             raw.pop("model_parallel", None), "model_parallel"
         )
+        model_kv_bytes_per_token = _coerce_int_map(
+            raw.pop("model_kv_bytes_per_token", None), "model_kv_bytes_per_token"
+        )
         backends = _coerce_backends(raw.pop("backends", None))
         placement = _coerce_placement(raw.pop("placement", None), backends)
         inflight = _coerce_inflight(raw.pop("inflight", None))
@@ -246,6 +251,12 @@ class LaplacedConfig:
                 raise ValueError(
                     f"laplaced config: [model_parallel] value for {model_id!r} "
                     f"must be positive, got {parallel!r}"
+                )
+        for model_id, value in model_kv_bytes_per_token.items():
+            if value <= 0:
+                raise ValueError(
+                    f"laplaced config: [model_kv_bytes_per_token] value for {model_id!r} "
+                    f"must be positive, got {value!r}"
                 )
 
         for origin, tier in origins.items():
@@ -293,6 +304,7 @@ class LaplacedConfig:
             model_context=model_context,
             model_footprint_mb=model_footprint_mb,
             model_parallel=model_parallel,
+            model_kv_bytes_per_token=model_kv_bytes_per_token,
             backends=backends,
             placement=placement,
             inflight=inflight,
