@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 from laplace.adapter import LoadCost, LoadedModel, LoadGuardActive, ModelLoadError
@@ -68,6 +69,10 @@ class LMStudioAdapter:
         self._footprint_cache: dict[str, int | None] = {}
         self._models_dir = self._expand_home(models_dir or _DEFAULT_MODELS_DIR)
         self._catalog_entries: dict[str, dict] = {}
+        self.warm_catalog = False
+        self._request_catalog: ContextVar[dict[str, dict | None] | None] = ContextVar(
+            "lmstudio_request_catalog", default=None
+        )
         self._kv_specs_cache: dict[str, list[tuple[int, int | None]] | None] = {}
         # Serialize mutations; resident admissions never wait for this lock.
         self._load_lock = asyncio.Lock()
@@ -234,6 +239,11 @@ class LMStudioAdapter:
         base = self.base_id(model_id)
         if base in self._catalog_entries:
             return self._catalog_entries[base]
+        request_cache = self._request_catalog.get()
+        if request_cache is not None and base in request_cache:
+            return request_cache[base]
+        if request_cache is not None:
+            request_cache[base] = None
         try:
             rc, out, err = await self._run(["ls", "--json"], timeout=30.0)
             entries = json.loads(out or "[]") if rc == 0 else []
@@ -246,6 +256,17 @@ class LMStudioAdapter:
             if isinstance(entry, dict) and self._matches(entry, base):
                 self._catalog_entries[base] = entry
                 return entry
+        return None
+
+    async def max_context_length(self, model_id: str) -> int | None:
+        entry = await self._catalog_entry(model_id)
+        if entry is None:
+            return None
+        value = entry.get("maxContextLength")
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+        if isinstance(value, str) and value.isdigit() and int(value) > 0:
+            return int(value)
         return None
 
     async def _variant_dir(self, entry: dict) -> str | None:
@@ -541,7 +562,7 @@ class LMStudioAdapter:
         Returns True when the catalog was reachable (validation ran, including
         the no-op for an empty id set) and False when it was unavailable.
         """
-        if not model_ids:
+        if not model_ids and not self.warm_catalog:
             return True
         try:
             keys = await self._catalog_keys()
@@ -567,6 +588,8 @@ class LMStudioAdapter:
                 for entry in entries
             ):
                 raise ValueError("expected a catalog array with exact modelKey values")
+            if self.warm_catalog:
+                self._catalog_entries = {entry["modelKey"]: entry for entry in entries}
             return {entry["modelKey"] for entry in entries}
         except Exception as exc:
             raise ModelLoadError(f"lmstudio cannot validate catalog keys: {exc}") from exc

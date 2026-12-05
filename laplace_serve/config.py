@@ -74,6 +74,7 @@ class LaplacedConfig:
     fit_context_min_output_tokens: int = 8192
     # Opt-in: a request with no max_tokens may use the model's whole configured window for output (need = configured context). The caller's own max_tokens always wins. Off keeps fit_context_min_output_tokens.
     fit_context_output_from_window: bool = False
+    unlisted_model_max_context: bool = False
     # Origins that get fit_context_output_from_window even when the global flag
     # is off (e.g. ["hermes"]). Empty = only the global flag decides.
     fit_context_output_from_window_origins: tuple[str, ...] = ()
@@ -206,6 +207,7 @@ class LaplacedConfig:
         for flag in (
             "fit_context_admission",
             "fit_context_output_from_window",
+            "unlisted_model_max_context",
             "measured_eviction",
             "fit_context_best_effort",
             "fit_context_word_estimate",

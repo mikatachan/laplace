@@ -117,6 +117,7 @@ async def _on_startup(app: web.Application) -> None:
     config = app[CONFIG]
     adapter = app[ADAPTER]
     if isinstance(adapter, LMStudioAdapter):
+        adapter.warm_catalog = config.unlisted_model_max_context
         model_ids = (
             set(config.model_context)
             | set(config.model_footprint_mb)
@@ -211,6 +212,17 @@ async def _on_cleanup(app: web.Application) -> None:
 
 
 async def _governed(request: web.Request) -> web.StreamResponse:
+    adapter = request.app[ADAPTER]
+    if request.app[CONFIG].unlisted_model_max_context and isinstance(adapter, LMStudioAdapter):
+        token = adapter._request_catalog.set({})
+        try:
+            return await _governed_request(request)
+        finally:
+            adapter._request_catalog.reset(token)
+    return await _governed_request(request)
+
+
+async def _governed_request(request: web.Request) -> web.StreamResponse:
     config = request.app[CONFIG]
     path_origin = request.match_info.get("origin")
     if config.governed_rest_auth:
@@ -226,6 +238,9 @@ async def _governed(request: web.Request) -> web.StreamResponse:
     model = config.canonical_model_id(requested_model)
     forwarded_body = _canonicalize_forwarded_model(body, requested_model, model)
     ctx = config.model_context.get(model, config.default_context_length) if model else None
+    if (model and model not in config.model_context and config.unlisted_model_max_context
+            and isinstance(request.app[ADAPTER], LMStudioAdapter)):
+        ctx = await request.app[ADAPTER].max_context_length(model) or ctx
     allowance = _output_allowance(config, ctx, origin)
     need_ctx = (
         _estimate_need_tokens(

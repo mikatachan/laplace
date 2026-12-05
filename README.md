@@ -272,6 +272,7 @@ fit_context_admission = true
 measured_eviction = true
 # fit_context_min_output_tokens = 8192   # default
 # fit_context_output_from_window = false   # default
+# unlisted_model_max_context = false       # default
 ```
 
 - **`fit_context_admission`**: each request gets a context need: the request
@@ -314,6 +315,10 @@ measured_eviction = true
   context, so such a request cannot use a smaller fit-sized load: it waits for
   a load at the configured context unless `fit_context_best_effort` caps the
   need.
+
+- **`unlisted_model_max_context`** (off by default): use LM Studio's catalog
+  maximum context for models absent from `[model_context]`. If unavailable,
+  use `default_context_length`. Explicit model contexts remain unchanged.
 
 Rollback: set either flag to `false` (or delete the line) and restart laplaced.
 
