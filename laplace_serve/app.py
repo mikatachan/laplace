@@ -127,7 +127,7 @@ async def _on_startup(app: web.Application) -> None:
         )
         if not model_ids and adapter.warm_catalog:
             app[CATALOG_WARM_TASK] = asyncio.create_task(
-                adapter.validate_model_ids(model_ids), name="laplace:catalog-warm"
+                _warm_catalog(adapter), name="laplace:catalog-warm"
             )
         elif not await adapter.validate_model_ids(model_ids):
             # Boot raced LM Studio startup: the catalog was unreachable, so
@@ -172,6 +172,21 @@ async def _adopt_resident(app: web.Application) -> None:
         log.exception("laplaced: adopting resident models at startup failed")
         return
     log.info("laplaced: adopted %d resident model(s) as managed: %s", len(adopted), adopted)
+
+
+async def _warm_catalog(adapter: LMStudioAdapter) -> None:
+    """Warm the catalog until it is available or shutdown cancels the task."""
+    attempt = 0
+    while True:
+        try:
+            await adapter._catalog_keys()
+            return
+        except Exception as exc:  # noqa: BLE001 - background warm-up must survive failures
+            if attempt == 0:
+                log.warning("lmstudio startup catalog warm-up failed: %s", exc)
+        delays = STARTUP_VALIDATION_RETRY_DELAYS
+        await asyncio.sleep(delays[min(attempt, len(delays) - 1)])
+        attempt += 1
 
 
 async def _retry_startup_validation(
