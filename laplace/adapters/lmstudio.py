@@ -243,6 +243,20 @@ class LMStudioAdapter:
         base = self.base_id(model_id)
         if base in self._catalog_entries:
             return self._catalog_entries[base]
+        if not self.warm_catalog:
+            try:
+                rc, out, err = await self._run(["ls", "--json"], timeout=30.0)
+                entries = json.loads(out or "[]") if rc == 0 else []
+            except Exception as exc:  # noqa: BLE001
+                log.warning("lmstudio: catalog lookup failed for %s: %s", model_id, exc)
+                return None
+            if not isinstance(entries, list):
+                return None
+            for entry in entries:
+                if isinstance(entry, dict) and self._matches(entry, base):
+                    self._catalog_entries[base] = entry
+                    return entry
+            return None
         request_cache = self._request_catalog.get()
         if request_cache is not None and base in request_cache:
             return request_cache[base]

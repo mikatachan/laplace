@@ -136,6 +136,7 @@ async def test_concurrent_requests_share_cold_lookup(monkeypatch):
 async def test_negative_cache_expires(monkeypatch, failure):
     import laplace.adapters.lmstudio as lmstudio
     adapter = LMStudioAdapter()
+    adapter.warm_catalog = True
     calls = 0
     now = [100.0]
     monkeypatch.setattr(lmstudio.time, "monotonic", lambda: now[0])
@@ -153,6 +154,48 @@ async def test_negative_cache_expires(monkeypatch, failure):
     assert calls == 1
     now[0] += lmstudio._CATALOG_NEGATIVE_TTL_S + 0.1
     assert await adapter.max_context_length("new") == 262144
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_flag_off_load_cost_retries_after_catalog_timeout(monkeypatch):
+    adapter = LMStudioAdapter()
+    calls = []
+
+    async def run(args, timeout):
+        calls.append(args)
+        if len(calls) == 1:
+            raise asyncio.TimeoutError()
+        return 0, json.dumps([{"modelKey": "m", "sizeBytes": 4 * 1024**3}]), ""
+
+    monkeypatch.setattr(adapter, "_run", run)
+    assert await adapter.load_cost("m", 8192) is None
+    assert await adapter.load_cost("m", 8192) is not None
+    assert calls == [["ls", "--json"], ["ls", "--json"]]
+
+
+@pytest.mark.asyncio
+async def test_flag_off_concurrent_catalog_misses_do_not_share_fetch(monkeypatch):
+    adapter = LMStudioAdapter()
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def run(args, timeout):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            entered.set()
+        await release.wait()
+        return 0, "[]", ""
+
+    monkeypatch.setattr(adapter, "_run", run)
+    tasks = [asyncio.create_task(adapter.load_cost("m", 8192)) for _ in range(2)]
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+    finally:
+        release.set()
+        results = await asyncio.gather(*tasks)
+    assert results == [None, None]
     assert calls == 2
 
 
