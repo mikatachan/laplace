@@ -50,6 +50,7 @@ INFLIGHT = web.AppKey("inflight", InflightRegistry)
 READYZ_PS_CHECK = web.AppKey("readyz_ps_check", object)
 UPSTREAM_LISTENER_CHECK = web.AppKey("upstream_listener_check", object)
 CATALOG_CHECK = web.AppKey("catalog_check", object)
+CATALOG_WARM_TASK = web.AppKey("catalog_warm_task", Optional[asyncio.Task])
 STARTUP_VALIDATION_RETRY_TASK = web.AppKey(
     "startup_validation_retry_task", Optional[asyncio.Task]
 )
@@ -117,13 +118,18 @@ async def _on_startup(app: web.Application) -> None:
     config = app[CONFIG]
     adapter = app[ADAPTER]
     if isinstance(adapter, LMStudioAdapter):
+        adapter.warm_catalog = config.unlisted_model_max_context
         model_ids = (
             set(config.model_context)
             | set(config.model_footprint_mb)
             | set(config.model_parallel)
             | set(config.model_kv_bytes_per_token)
         )
-        if not await adapter.validate_model_ids(model_ids):
+        if not model_ids and adapter.warm_catalog:
+            app[CATALOG_WARM_TASK] = asyncio.create_task(
+                adapter.validate_model_ids(model_ids), name="laplace:catalog-warm"
+            )
+        elif not await adapter.validate_model_ids(model_ids):
             # Boot raced LM Studio startup: the catalog was unreachable, so
             # stale configured ids were never reported. Retry in the background
             # (never blocking or failing startup) until it succeeds or exhausts.
@@ -198,19 +204,31 @@ async def _on_cleanup(app: web.Application) -> None:
     await app[FLEET].close()
     # Cancel the retry task BEFORE closing the session: a failure while
     # closing must not skip the cancel and leave the task running.
-    task = app.get(STARTUP_VALIDATION_RETRY_TASK)
-    if task is not None and not task.done():
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+    for key in (STARTUP_VALIDATION_RETRY_TASK, CATALOG_WARM_TASK):
+        task = app.get(key)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
     session = app.get(SESSION)
     if session is not None:
         await session.close()
 
 
 async def _governed(request: web.Request) -> web.StreamResponse:
+    adapter = request.app[ADAPTER]
+    if request.app[CONFIG].unlisted_model_max_context and isinstance(adapter, LMStudioAdapter):
+        token = adapter._request_catalog.set({})
+        try:
+            return await _governed_request(request)
+        finally:
+            adapter._request_catalog.reset(token)
+    return await _governed_request(request)
+
+
+async def _governed_request(request: web.Request) -> web.StreamResponse:
     config = request.app[CONFIG]
     path_origin = request.match_info.get("origin")
     if config.governed_rest_auth:
@@ -226,6 +244,9 @@ async def _governed(request: web.Request) -> web.StreamResponse:
     model = config.canonical_model_id(requested_model)
     forwarded_body = _canonicalize_forwarded_model(body, requested_model, model)
     ctx = config.model_context.get(model, config.default_context_length) if model else None
+    if (model and model not in config.model_context and config.unlisted_model_max_context
+            and isinstance(request.app[ADAPTER], LMStudioAdapter)):
+        ctx = await request.app[ADAPTER].max_context_length(model) or ctx
     allowance = _output_allowance(config, ctx, origin)
     need_ctx = (
         _estimate_need_tokens(

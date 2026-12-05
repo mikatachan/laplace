@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 from laplace.adapter import LoadCost, LoadedModel, LoadGuardActive, ModelLoadError
@@ -31,6 +32,8 @@ _FALLBACK_KV_BYTES_PER_TOKEN = 256 * 1024
 _FALLBACK_PARALLEL = 4
 # Runtime buffers beyond weights and KV, as a fraction of weights.
 _RUNTIME_OVERHEAD = 0.10
+# Retry missing or unavailable catalog entries soon after a download or recovery.
+_CATALOG_NEGATIVE_TTL_S = 5.0
 
 
 @dataclass
@@ -68,6 +71,12 @@ class LMStudioAdapter:
         self._footprint_cache: dict[str, int | None] = {}
         self._models_dir = self._expand_home(models_dir or _DEFAULT_MODELS_DIR)
         self._catalog_entries: dict[str, dict] = {}
+        self._catalog_negative: dict[str, float] = {}
+        self._catalog_inflight: dict[str, asyncio.Task] = {}
+        self.warm_catalog = False
+        self._request_catalog: ContextVar[dict[str, dict | None] | None] = ContextVar(
+            "lmstudio_request_catalog", default=None
+        )
         self._kv_specs_cache: dict[str, list[tuple[int, int | None]] | None] = {}
         # Serialize mutations; resident admissions never wait for this lock.
         self._load_lock = asyncio.Lock()
@@ -234,18 +243,64 @@ class LMStudioAdapter:
         base = self.base_id(model_id)
         if base in self._catalog_entries:
             return self._catalog_entries[base]
+        if not self.warm_catalog:
+            try:
+                rc, out, err = await self._run(["ls", "--json"], timeout=30.0)
+                entries = json.loads(out or "[]") if rc == 0 else []
+            except Exception as exc:  # noqa: BLE001
+                log.warning("lmstudio: catalog lookup failed for %s: %s", model_id, exc)
+                return None
+            if not isinstance(entries, list):
+                return None
+            for entry in entries:
+                if isinstance(entry, dict) and self._matches(entry, base):
+                    self._catalog_entries[base] = entry
+                    return entry
+            return None
+        request_cache = self._request_catalog.get()
+        if request_cache is not None and base in request_cache:
+            return request_cache[base]
+        if self._catalog_negative.get(base, 0) > time.monotonic():
+            return None
+        task = self._catalog_inflight.get(base)
+        if task is None:
+            task = asyncio.create_task(self._fetch_catalog_entry(base))
+            self._catalog_inflight[base] = task
+        entry = await asyncio.shield(task)
+        if request_cache is not None:
+            request_cache[base] = entry
+        return entry
+
+    async def _fetch_catalog_entry(self, base: str) -> dict | None:
         try:
             rc, out, err = await self._run(["ls", "--json"], timeout=30.0)
             entries = json.loads(out or "[]") if rc == 0 else []
+            if isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, dict) and self._matches(entry, base):
+                        self._catalog_entries[base] = entry
+                        self._catalog_negative.pop(base, None)
+                        return entry
         except Exception as exc:  # noqa: BLE001
-            log.warning("lmstudio: catalog lookup failed for %s: %s", model_id, exc)
+            log.warning("lmstudio: catalog lookup failed for %s: %s", base, exc)
+        finally:
+            self._catalog_inflight.pop(base, None)
+        self._catalog_negative[base] = time.monotonic() + _CATALOG_NEGATIVE_TTL_S
+        return None
+
+    async def max_context_length(self, model_id: str) -> int | None:
+        entry = await self._catalog_entry(model_id)
+        if entry is None:
             return None
-        if not isinstance(entries, list):
-            return None
-        for entry in entries:
-            if isinstance(entry, dict) and self._matches(entry, base):
-                self._catalog_entries[base] = entry
-                return entry
+        value = entry.get("maxContextLength")
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+        if isinstance(value, str) and value.isascii() and value.isdigit():
+            try:
+                parsed = int(value)
+            except ValueError:
+                return None
+            return parsed if parsed > 0 else None
         return None
 
     async def _variant_dir(self, entry: dict) -> str | None:
@@ -541,7 +596,7 @@ class LMStudioAdapter:
         Returns True when the catalog was reachable (validation ran, including
         the no-op for an empty id set) and False when it was unavailable.
         """
-        if not model_ids:
+        if not model_ids and not self.warm_catalog:
             return True
         try:
             keys = await self._catalog_keys()
@@ -567,6 +622,12 @@ class LMStudioAdapter:
                 for entry in entries
             ):
                 raise ValueError("expected a catalog array with exact modelKey values")
+            if self.warm_catalog:
+                for entry in entries:
+                    for key in ("identifier", "modelKey", "path"):
+                        value = entry.get(key)
+                        if isinstance(value, str) and value:
+                            self._catalog_entries.setdefault(self.base_id(value), entry)
             return {entry["modelKey"] for entry in entries}
         except Exception as exc:
             raise ModelLoadError(f"lmstudio cannot validate catalog keys: {exc}") from exc
