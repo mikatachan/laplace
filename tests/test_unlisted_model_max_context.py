@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 
 import pytest
 from aiohttp import web
@@ -258,3 +259,78 @@ async def test_warm_cache_preserves_catalog_match_order_for_load_cost(monkeypatc
     warm.warm_catalog = True
     assert await warm.validate_model_ids({"target"})
     assert await warm.load_cost("target", 1024) == await cold.load_cost("target", 1024)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entries,query", [
+    ([{"modelKey": "other", "identifier": "target:2"}], "target:7"),
+    ([{"modelKey": "target:2"}], "target:7"),
+    ([{"modelKey": "other", "path": "target:2"}], "target:7"),
+    ([{"modelKey": "first", "path": "target:2"},
+      {"modelKey": "target", "identifier": "target"}], "target:7"),
+    ([{"modelKey": "other", "path": ""}], ""),
+])
+async def test_warm_cache_matches_cold_catalog_order(monkeypatch, entries, query):
+    async def run(args, timeout):
+        return 0, json.dumps(entries), ""
+
+    warm, cold = LMStudioAdapter(), LMStudioAdapter()
+    monkeypatch.setattr(warm, "_run", run)
+    monkeypatch.setattr(cold, "_run", run)
+    warm.warm_catalog = True
+    assert await warm.validate_model_ids(set())
+    assert await warm._catalog_entry(query) == await cold._catalog_entry(query) == entries[0]
+
+
+@pytest.mark.asyncio
+async def test_warm_retries_unavailable_catalog_without_unretrieved_exception(monkeypatch, caplog):
+    import laplace_serve.app as app_mod
+
+    adapter = LMStudioAdapter()
+    calls = 0
+    async def run(args, timeout):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return 1, "", "unreachable"
+        return 0, '[{"modelKey":"m","maxContextLength":131072}]', ""
+
+    monkeypatch.setattr(adapter, "_run", run)
+    monkeypatch.setattr(app_mod, "STARTUP_VALIDATION_RETRY_DELAYS", (0.0,))
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+    exceptions = []
+    loop.set_exception_handler(lambda loop, context: exceptions.append(context))
+    try:
+        cfg = LaplacedConfig(reaper_sweep=False, unlisted_model_max_context=True)
+        with caplog.at_level(logging.WARNING):
+            async with make_harness(upstream_app=web.Application(), config=cfg, adapter=adapter) as h:
+                await asyncio.wait_for(h.client.app[app_mod.CATALOG_WARM_TASK], 1)
+                assert await adapter.max_context_length("m") == 131072
+            await asyncio.sleep(0)
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "startup catalog warm-up failed" in warnings[0].message
+        assert calls == 2
+        assert not exceptions
+    finally:
+        loop.set_exception_handler(previous)
+
+
+@pytest.mark.asyncio
+async def test_warm_retry_cancelled_on_shutdown(monkeypatch):
+    import laplace_serve.app as app_mod
+
+    adapter = LMStudioAdapter()
+    failed = asyncio.Event()
+    async def run(args, timeout):
+        failed.set()
+        return 1, "", "unreachable"
+
+    monkeypatch.setattr(adapter, "_run", run)
+    monkeypatch.setattr(app_mod, "STARTUP_VALIDATION_RETRY_DELAYS", (3600.0,))
+    cfg = LaplacedConfig(reaper_sweep=False, unlisted_model_max_context=True)
+    async with make_harness(upstream_app=web.Application(), config=cfg, adapter=adapter) as h:
+        task = h.client.app[app_mod.CATALOG_WARM_TASK]
+        await asyncio.wait_for(failed.wait(), 1)
+    assert task.cancelled()

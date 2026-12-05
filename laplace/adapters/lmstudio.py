@@ -612,6 +612,12 @@ class LMStudioAdapter:
         return True
 
     async def _catalog_keys(self) -> set[str]:
+        """Index each matching field in catalog order, like _catalog_entry's scan.
+
+        _matches compares base_id for each string field. Indexing those same
+        values with setdefault therefore retains the first matching entry,
+        including when fields from different entries collide.
+        """
         try:
             rc, out, err = await self._run(["ls", "--json"], timeout=30.0)
             if rc != 0:
@@ -626,7 +632,7 @@ class LMStudioAdapter:
                 for entry in entries:
                     for key in ("identifier", "modelKey", "path"):
                         value = entry.get(key)
-                        if isinstance(value, str) and value:
+                        if isinstance(value, str):
                             self._catalog_entries.setdefault(self.base_id(value), entry)
             return {entry["modelKey"] for entry in entries}
         except Exception as exc:
