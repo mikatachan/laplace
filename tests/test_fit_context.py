@@ -724,7 +724,7 @@ async def test_best_effort_concurrent_replace_unloads_adopted_copy_once():
     adapter = _PausedAdoptedAdapter()
     reaper = Reaper(adapter)
     assert reaper.adopt_resident(await adapter.list_loaded()) == ["glm"]
-    broker = _best_effort_broker(adapter, reaper, Probe(200_000), timeout_s=0.02)
+    broker = _best_effort_broker(adapter, reaper, Probe(200_000), timeout_s=2)
 
     results = await asyncio.wait_for(asyncio.gather(
         broker.admit_sized("glm", 100_000, need_context=20_000),

@@ -334,3 +334,35 @@ async def test_warm_retry_cancelled_on_shutdown(monkeypatch):
         task = h.client.app[app_mod.CATALOG_WARM_TASK]
         await asyncio.wait_for(failed.wait(), 1)
     assert task.cancelled()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('contexts', 'expected'), [
+    ({'pub/name:2': 111, 'pub/name': 222, 'name': 333, 'cat/alias': 444}, 111),
+    ({'pub/name': 222, 'name': 333, 'cat/alias': 444}, 222),
+    ({'name': 333, 'cat/alias': 444}, 333),
+    ({'cat/alias': 444}, 444),
+    ({'alias': 555}, 555),
+    ({'cat/identifier': 666}, 666),
+    ({'identifier': 777}, 777),
+])
+async def test_request_context_table_resolution(monkeypatch, contexts, expected):
+    import laplace_serve.app as app_mod
+
+    adapter = LMStudioAdapter()
+    async def catalog(_):
+        return {'modelKey': 'cat/alias:3', 'identifier': 'cat/identifier:4'}
+    seen = []
+    async def route(request, origin, tier, model, stream, ctx, body, need_ctx):
+        seen.append(ctx)
+        return web.json_response({})
+    async def validate(_):
+        return True
+    monkeypatch.setattr(adapter, 'validate_model_ids', validate)
+    monkeypatch.setattr(adapter, '_catalog_entry', catalog)
+    monkeypatch.setattr(app_mod, '_route', route)
+    config = LaplacedConfig(reaper_sweep=False, model_context=contexts)
+    async with make_harness(upstream_app=web.Application(), config=config, adapter=adapter) as h:
+        resp = await h.client.post('/v1/completions', json={'model': 'pub/name:2'})
+        assert resp.status == 200
+    assert seen == [expected]

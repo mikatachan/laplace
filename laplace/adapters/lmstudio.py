@@ -13,6 +13,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 
 from laplace.adapter import LoadCost, LoadedModel, LoadGuardActive, ModelLoadError
+from laplace.model_ids import resolve_model_table
 
 log = logging.getLogger(__name__)
 
@@ -67,6 +68,9 @@ class LMStudioAdapter:
         self._unload_verify_delay_s = unload_verify_delay_s
         self._load_timeout_s = load_timeout_s
         self._load_grace_s = load_grace_s
+        self._footprint_raw = footprint_overrides or {}
+        self._parallel_raw = parallel_overrides or {}
+        self._kv_raw = kv_bytes_per_token_overrides or {}
         self._footprint_overrides = self._normalize_overrides(footprint_overrides)
         self._parallel_overrides = self._normalize_overrides(parallel_overrides)
         self._kv_bytes_per_token_overrides = self._normalize_overrides(kv_bytes_per_token_overrides)
@@ -142,6 +146,11 @@ class LMStudioAdapter:
         override = self._footprint_overrides.get(self.base_id(model_id))
         if override is not None:
             return override
+        if self._footprint_raw:
+            entry = await self._catalog_entry(model_id)
+            override = resolve_model_table(self._footprint_raw, model_id, entry)
+            if override is not None:
+                return override
         if model_id in self._footprint_cache:
             return self._footprint_cache[model_id]
 
@@ -212,10 +221,14 @@ class LMStudioAdapter:
         else:
             override = self._footprint_overrides.get(base)
             if override is None:
+                override = resolve_model_table(self._footprint_raw, model_id, entry)
+            if override is None:
                 return None
             weights_mb = override
             estimate.append("weights=footprint-table")
         parallel = self._parallel_overrides.get(base)
+        if parallel is None:
+            parallel = resolve_model_table(self._parallel_raw, model_id, entry)
         if parallel is None:
             parallel = _FALLBACK_PARALLEL
             estimate.append(f"parallel=unconfigured({parallel})")
@@ -226,6 +239,8 @@ class LMStudioAdapter:
             specs = await self._kv_specs(base, entry)
             if specs is None:
                 kv_override = self._kv_bytes_per_token_overrides.get(base)
+                if kv_override is None:
+                    kv_override = resolve_model_table(self._kv_raw, model_id, entry)
                 if kv_override is None:
                     per_sequence = _FALLBACK_KV_BYTES_PER_TOKEN * context_length
                     estimate.append("kv=no-architecture")
@@ -250,17 +265,8 @@ class LMStudioAdapter:
         The request id is tried first, then the resolved catalog entry's
         ``modelKey`` and ``identifier``, so every id of one model matches.
         """
-        ids = [model_id]
-        if entry:
-            ids += [entry.get(k) for k in ("modelKey", "identifier")]
-        for value in ids:
-            if not isinstance(value, str) or not value:
-                continue
-            base = self.base_id(value)
-            for key in (value, base, base.rsplit("/", 1)[-1]):
-                if key in self._runtime_overhead_overrides:
-                    return self._runtime_overhead_overrides[key]
-        return _RUNTIME_OVERHEAD
+        value = resolve_model_table(self._runtime_overhead_overrides, model_id, entry)
+        return _RUNTIME_OVERHEAD if value is None else value
 
     async def _catalog_entry(self, model_id: str) -> dict | None:
         base = self.base_id(model_id)
@@ -428,6 +434,9 @@ class LMStudioAdapter:
             try:
                 load_args = ["load", model_id, "--context-length", str(context_length)]
                 parallel = self._parallel_overrides.get(base)
+                if parallel is None and self._parallel_raw:
+                    entry = await self._catalog_entry(model_id)
+                    parallel = resolve_model_table(self._parallel_raw, model_id, entry)
                 if parallel is not None:
                     load_args.extend(["--parallel", str(parallel)])
                 load_args.append("-y")
