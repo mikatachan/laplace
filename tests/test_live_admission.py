@@ -498,6 +498,25 @@ async def test_exact_runtime_overhead_key_beats_bare_key(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_runtime_overhead_matches_catalog_entry_keys(tmp_path):
+    catalog = [{"modelKey": "org/big", "identifier": "big", "path": "missing",
+                "sizeBytes": 1000 * _MIB}]
+
+    async def fake_run(args, timeout):
+        assert args == ["ls", "--json"]
+        return 0, json.dumps(catalog), ""
+
+    for key in ("org/big", "big"):
+        adapter, _, _ = build_components(
+            LaplacedConfig.from_dict({"model_runtime_overhead": {key: 0.03}})
+        )
+        adapter._models_dir = str(tmp_path)
+        adapter._run = fake_run
+        for requested in ("big", "org/big", "big:2"):
+            assert (await adapter.load_cost(requested, None)).overhead_mb == 30, (key, requested)
+
+
+@pytest.mark.asyncio
 async def test_lmstudio_load_cost_resolves_hub_variant_directory(tmp_path):
     # Reproduces `lms ls --json` for gemma-4-26b: path and indexedModelIdentifier
     # are the hub id; the files live under the variant's real directory.

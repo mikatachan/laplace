@@ -238,17 +238,28 @@ class LMStudioAdapter:
         return LoadCost(
             weights_mb=weights_mb,
             kv_mb=kv_mb,
-            overhead_mb=math.ceil(weights_mb * self._runtime_overhead(model_id, base)),
+            overhead_mb=math.ceil(weights_mb * self._runtime_overhead(model_id, entry)),
             context_length=context_length,
             parallel=parallel,
             estimate=tuple(estimate),
         )
 
-    def _runtime_overhead(self, model_id: str, base: str) -> float:
-        """Exact id, then base id, then the bare name after the last ``/``."""
-        for key in (model_id, base, base.rsplit("/", 1)[-1]):
-            if key in self._runtime_overhead_overrides:
-                return self._runtime_overhead_overrides[key]
+    def _runtime_overhead(self, model_id: str, entry: dict | None) -> float:
+        """Exact id, then base id, then the bare name after the last ``/``.
+
+        The request id is tried first, then the resolved catalog entry's
+        ``modelKey`` and ``identifier``, so every id of one model matches.
+        """
+        ids = [model_id]
+        if entry:
+            ids += [entry.get(k) for k in ("modelKey", "identifier")]
+        for value in ids:
+            if not isinstance(value, str) or not value:
+                continue
+            base = self.base_id(value)
+            for key in (value, base, base.rsplit("/", 1)[-1]):
+                if key in self._runtime_overhead_overrides:
+                    return self._runtime_overhead_overrides[key]
         return _RUNTIME_OVERHEAD
 
     async def _catalog_entry(self, model_id: str) -> dict | None:

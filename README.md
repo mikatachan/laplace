@@ -264,8 +264,10 @@ is lower or higher, set a fraction of weights between 0 and 1:
 ```
 
 At cost time laplace looks up the requested id, then that id without a `:N`
-instance suffix, then the bare name after its last `/`. The first match wins,
-so `"org/model"` beats `"model"` when both are set. This table never changes
+instance suffix, then the bare name after its last `/`. It then tries the same
+three forms of the matched catalog entry's `modelKey` and `identifier`, so
+every id of one model finds the same entry. The first match wins, so a request
+for `org/model` uses `"org/model"` over `"model"` when both are set. This table never changes
 which model a request resolves to. Models without an entry keep 10%. A value
 that is not a number, is negative, or is above 1 is a config error, as is a
 non-table value. Lowering the
