@@ -235,3 +235,46 @@ def test_inflight_table_parses(tmp_path):
 def test_inflight_validation(table, message):
     with pytest.raises(ValueError, match=message):
         LaplacedConfig.from_dict({"inflight": table})
+
+
+def test_runtime_overhead_defaults_to_empty():
+    assert LaplacedConfig.from_dict({}).model_runtime_overhead == {}
+
+
+def test_runtime_overhead_parsed_as_float():
+    config = LaplacedConfig.from_dict({"model_runtime_overhead": {"a/m": 0.03, "b/m": 1}})
+    assert config.model_runtime_overhead == {"a/m": 0.03, "b/m": 1.0}
+    assert isinstance(config.model_runtime_overhead["b/m"], float)
+
+
+@pytest.mark.parametrize("value", [-0.01, 1.01, 2, "0.05", True])
+def test_bad_runtime_overhead_rejected_on_toml_load(tmp_path, value):
+    path = tmp_path / "config.toml"
+    import json
+    path.write_text(f'[model_runtime_overhead]\nm = {json.dumps(value)}\n')
+    with pytest.raises(ValueError, match=r"\[model_runtime_overhead\].*must be"):
+        LaplacedConfig.from_toml_file(str(path))
+
+
+@pytest.mark.parametrize("value", [False, 0, "", []])
+def test_falsy_non_table_runtime_overhead_rejected(value):
+    with pytest.raises(ValueError, match=r"\[model_runtime_overhead\] must be a table"):
+        LaplacedConfig.from_dict({"model_runtime_overhead": value})
+
+
+def test_runtime_overhead_keys_kept_as_written():
+    config = LaplacedConfig.from_dict({
+        "model_context": {"org/big": 8192},
+        "model_runtime_overhead": {"big": 0.03, "org/big": 0.05},
+    })
+    assert config.model_runtime_overhead == {"big": 0.03, "org/big": 0.05}
+
+
+def test_runtime_overhead_keys_do_not_change_request_resolution():
+    base = {"model_context": {"a/m": 8192}}
+    assert LaplacedConfig.from_dict(base).canonical_model_id("m") == "a/m"
+    config = LaplacedConfig.from_dict({**base, "model_runtime_overhead": {"b/m": 0.03}})
+    assert config.canonical_model_id("m") == "a/m"
+    # An overhead-only key is not a resolution target either.
+    only = LaplacedConfig.from_dict({"model_runtime_overhead": {"org/big-model": 0.03}})
+    assert only.canonical_model_id("big-model") == "big-model"

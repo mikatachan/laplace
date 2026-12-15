@@ -417,6 +417,106 @@ async def test_kv_override_only_replaces_missing_architecture(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_runtime_overhead_override_applies_per_model(tmp_path):
+    catalog = [
+        {"modelKey": key, "path": "missing", "sizeBytes": 1000 * _MIB}
+        for key in ("org/big", "org/other")
+    ]
+
+    async def fake_run(args, timeout):
+        assert args == ["ls", "--json"]
+        return 0, json.dumps(catalog), ""
+
+    baseline, _, _ = build_components(LaplacedConfig.from_dict({}))
+    config = LaplacedConfig.from_dict({"model_runtime_overhead": {"org/big": 0.03}})
+    configured, _, _ = build_components(config)
+    for adapter in (baseline, configured):
+        adapter._models_dir = str(tmp_path)
+        adapter._run = fake_run
+
+    # Default stays 10% of weights, with and without the table configured.
+    assert (await baseline.load_cost("org/big", None)).overhead_mb == 100
+    assert await configured.load_cost("org/other", 8192) == await baseline.load_cost("org/other", 8192)
+    # Canonical id and base id (":N" instance suffix) both match.
+    assert (await configured.load_cost("org/big", None)).overhead_mb == 30
+    assert (await configured.load_cost("org/big:2", None)).overhead_mb == 30
+    big = await configured.load_cost("org/big", 8192)
+    assert big.overhead_mb == 30
+    assert big.weights_mb == 1000
+    assert big.kv_mb == (await baseline.load_cost("org/big", 8192)).kv_mb
+    assert big.estimate == (await baseline.load_cost("org/big", 8192)).estimate
+
+
+@pytest.mark.asyncio
+async def test_bare_runtime_overhead_key_applies_to_full_request_id():
+    config = LaplacedConfig.from_dict({
+        "model_context": {"org/big": 8192},
+        "model_footprint_mb": {"org/big": 1000},
+        "model_runtime_overhead": {"big": 0.03},
+    })
+    adapter, _, _ = build_components(config)
+
+    async def no_catalog(args, timeout):
+        return 1, "", "offline"
+
+    adapter._run = no_catalog
+    for requested in ("org/big", "big", "org/big:2"):
+        model = config.canonical_model_id(requested)
+        assert (await adapter.load_cost(model, None)).overhead_mb == 30
+
+
+@pytest.mark.asyncio
+async def test_bare_runtime_overhead_key_applies_to_catalog_only_model(tmp_path):
+    catalog = [{"modelKey": "org/big", "path": "missing", "sizeBytes": 1000 * _MIB}]
+
+    async def fake_run(args, timeout):
+        assert args == ["ls", "--json"]
+        return 0, json.dumps(catalog), ""
+
+    adapter, _, _ = build_components(
+        LaplacedConfig.from_dict({"model_runtime_overhead": {"big": 0.03}})
+    )
+    adapter._models_dir = str(tmp_path)
+    adapter._run = fake_run
+    assert (await adapter.load_cost("org/big", None)).overhead_mb == 30
+    assert (await adapter.load_cost("org/big:2", None)).overhead_mb == 30
+
+
+@pytest.mark.asyncio
+async def test_exact_runtime_overhead_key_beats_bare_key(tmp_path):
+    catalog = [{"modelKey": "org/big", "path": "missing", "sizeBytes": 1000 * _MIB}]
+
+    async def fake_run(args, timeout):
+        return 0, json.dumps(catalog), ""
+
+    adapter, _, _ = build_components(LaplacedConfig.from_dict(
+        {"model_runtime_overhead": {"big": 0.03, "org/big": 0.05}}
+    ))
+    adapter._models_dir = str(tmp_path)
+    adapter._run = fake_run
+    assert (await adapter.load_cost("org/big", None)).overhead_mb == 50
+
+
+@pytest.mark.asyncio
+async def test_runtime_overhead_matches_catalog_entry_keys(tmp_path):
+    catalog = [{"modelKey": "org/big", "identifier": "big", "path": "missing",
+                "sizeBytes": 1000 * _MIB}]
+
+    async def fake_run(args, timeout):
+        assert args == ["ls", "--json"]
+        return 0, json.dumps(catalog), ""
+
+    for key in ("org/big", "big"):
+        adapter, _, _ = build_components(
+            LaplacedConfig.from_dict({"model_runtime_overhead": {key: 0.03}})
+        )
+        adapter._models_dir = str(tmp_path)
+        adapter._run = fake_run
+        for requested in ("big", "org/big", "big:2"):
+            assert (await adapter.load_cost(requested, None)).overhead_mb == 30, (key, requested)
+
+
+@pytest.mark.asyncio
 async def test_lmstudio_load_cost_resolves_hub_variant_directory(tmp_path):
     # Reproduces `lms ls --json` for gemma-4-26b: path and indexedModelIdentifier
     # are the hub id; the files live under the variant's real directory.

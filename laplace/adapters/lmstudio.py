@@ -31,6 +31,7 @@ _FALLBACK_KV_BYTES_PER_TOKEN = 256 * 1024
 # then applies its own default, which laplace cannot read.
 _FALLBACK_PARALLEL = 4
 # Runtime buffers beyond weights and KV, as a fraction of weights.
+# [model_runtime_overhead] replaces it per model.
 _RUNTIME_OVERHEAD = 0.10
 # Retry missing or unavailable catalog entries soon after a download or recovery.
 _CATALOG_NEGATIVE_TTL_S = 5.0
@@ -59,6 +60,7 @@ class LMStudioAdapter:
         parallel_overrides: dict[str, int] | None = None,
         models_dir: str | None = None,
         kv_bytes_per_token_overrides: dict[str, int] | None = None,
+        runtime_overhead_overrides: dict[str, float] | None = None,
     ):
         self._explicit_cli = lms_cli
         self._lms_cli = self._expand_home(lms_cli or _DEFAULT_LMS_CLI)
@@ -68,6 +70,9 @@ class LMStudioAdapter:
         self._footprint_overrides = self._normalize_overrides(footprint_overrides)
         self._parallel_overrides = self._normalize_overrides(parallel_overrides)
         self._kv_bytes_per_token_overrides = self._normalize_overrides(kv_bytes_per_token_overrides)
+        self._runtime_overhead_overrides = {
+            key: float(value) for key, value in (runtime_overhead_overrides or {}).items()
+        }
         self._footprint_cache: dict[str, int | None] = {}
         self._models_dir = self._expand_home(models_dir or _DEFAULT_MODELS_DIR)
         self._catalog_entries: dict[str, dict] = {}
@@ -233,11 +238,29 @@ class LMStudioAdapter:
         return LoadCost(
             weights_mb=weights_mb,
             kv_mb=kv_mb,
-            overhead_mb=math.ceil(weights_mb * _RUNTIME_OVERHEAD),
+            overhead_mb=math.ceil(weights_mb * self._runtime_overhead(model_id, entry)),
             context_length=context_length,
             parallel=parallel,
             estimate=tuple(estimate),
         )
+
+    def _runtime_overhead(self, model_id: str, entry: dict | None) -> float:
+        """Exact id, then base id, then the bare name after the last ``/``.
+
+        The request id is tried first, then the resolved catalog entry's
+        ``modelKey`` and ``identifier``, so every id of one model matches.
+        """
+        ids = [model_id]
+        if entry:
+            ids += [entry.get(k) for k in ("modelKey", "identifier")]
+        for value in ids:
+            if not isinstance(value, str) or not value:
+                continue
+            base = self.base_id(value)
+            for key in (value, base, base.rsplit("/", 1)[-1]):
+                if key in self._runtime_overhead_overrides:
+                    return self._runtime_overhead_overrides[key]
+        return _RUNTIME_OVERHEAD
 
     async def _catalog_entry(self, model_id: str) -> dict | None:
         base = self.base_id(model_id)

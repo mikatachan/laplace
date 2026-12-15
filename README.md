@@ -208,7 +208,8 @@ file_cache_reclaim_margin = 0.05
   has no figure. KV = per-layer K+V bytes from the model's `config.json` (under
   `~/.lmstudio/models/<path>`) x context length (sliding layers stop at their
   window; linear-attention layers are skipped) x parallel (`[model_parallel]`).
-  Overhead is 10% of weights.
+  Overhead is 10% of weights, or the fraction set for the model in
+  `[model_runtime_overhead]` (see below).
 - **Headroom** is read from `vm_stat` at each decision: free + speculative +
   file-cache credit, minus compressor growth since the previous reading, capped
   by the room left under `iogpu.wired_limit_mb`. The candidate file pool is
@@ -251,6 +252,27 @@ unavailable; a readable `config.json` takes precedence. The log marks this as
 calculation: laplace multiplies it by context length and `[model_parallel]`, or
 by four when parallel is unconfigured. Include a suitable safety margin in the
 configured value.
+
+### Per-model runtime overhead
+
+The overhead term defaults to 10% of weights. For a model whose measured peak
+is lower or higher, set a fraction of weights between 0 and 1:
+
+```toml
+[model_runtime_overhead]
+"org/model" = 0.03
+```
+
+At cost time laplace looks up the requested id, then that id without a `:N`
+instance suffix, then the bare name after its last `/`. It then tries the same
+three forms of the matched catalog entry's `modelKey` and `identifier`, so
+every id of one model finds the same entry. The first match wins, so a request
+for `org/model` uses `"org/model"` over `"model"` when both are set. This table never changes
+which model a request resolves to. Models without an entry keep 10%. A value
+that is not a number, is negative, or is above 1 is a config error, as is a
+non-table value. Lowering the
+fraction admits loads that the default would hold, so base it on a measured
+peak.
 
 If the cost does not fit, idle models are evicted when their weights would
 cover the shortfall. Freed memory is measured with `vm_stat`, not inferred
