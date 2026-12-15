@@ -417,6 +417,39 @@ async def test_kv_override_only_replaces_missing_architecture(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_runtime_overhead_override_applies_per_model(tmp_path):
+    catalog = [
+        {"modelKey": key, "path": "missing", "sizeBytes": 1000 * _MIB}
+        for key in ("org/big", "org/other")
+    ]
+
+    async def fake_run(args, timeout):
+        assert args == ["ls", "--json"]
+        return 0, json.dumps(catalog), ""
+
+    baseline, _, _ = build_components(LaplacedConfig.from_dict({}))
+    config = LaplacedConfig.from_dict({"model_runtime_overhead": {"org/big": 0.03}})
+    configured, _, _ = build_components(config)
+    for adapter in (baseline, configured):
+        adapter._models_dir = str(tmp_path)
+        adapter._run = fake_run
+
+    # Default stays 10% of weights, with and without the table configured.
+    assert (await baseline.load_cost("org/big", None)).overhead_mb == 100
+    assert await configured.load_cost("org/other", 8192) == await baseline.load_cost("org/other", 8192)
+    # Canonical id, base id (":N" instance suffix) and bare id all resolve.
+    assert (await configured.load_cost("org/big", None)).overhead_mb == 30
+    assert (await configured.load_cost("org/big:2", None)).overhead_mb == 30
+    canonical = config.canonical_model_id("big")
+    assert canonical == "org/big"
+    big = await configured.load_cost(canonical, 8192)
+    assert big.overhead_mb == 30
+    assert big.weights_mb == 1000
+    assert big.kv_mb == (await baseline.load_cost("org/big", 8192)).kv_mb
+    assert big.estimate == (await baseline.load_cost("org/big", 8192)).estimate
+
+
+@pytest.mark.asyncio
 async def test_lmstudio_load_cost_resolves_hub_variant_directory(tmp_path):
     # Reproduces `lms ls --json` for gemma-4-26b: path and indexedModelIdentifier
     # are the hub id; the files live under the variant's real directory.

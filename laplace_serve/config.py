@@ -116,6 +116,7 @@ class LaplacedConfig:
     model_footprint_mb: Mapping[str, int] = field(default_factory=dict)
     model_parallel: Mapping[str, int] = field(default_factory=dict)
     model_kv_bytes_per_token: Mapping[str, int] = field(default_factory=dict)
+    model_runtime_overhead: Mapping[str, float] = field(default_factory=dict)
     backends: Mapping[str, RemoteBackendConfig] = field(default_factory=dict)
     placement: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     inflight: InflightConfig = field(default_factory=InflightConfig)
@@ -151,6 +152,7 @@ class LaplacedConfig:
             | set(self.model_footprint_mb)
             | set(self.model_parallel)
             | set(self.model_kv_bytes_per_token)
+            | set(self.model_runtime_overhead)
         )
         if model_id in configured:
             return model_id
@@ -245,6 +247,9 @@ class LaplacedConfig:
         model_kv_bytes_per_token = _coerce_int_map(
             raw.pop("model_kv_bytes_per_token", None), "model_kv_bytes_per_token"
         )
+        model_runtime_overhead = _coerce_fraction_map(
+            raw.pop("model_runtime_overhead", None), "model_runtime_overhead"
+        )
         backends = _coerce_backends(raw.pop("backends", None))
         placement = _coerce_placement(raw.pop("placement", None), backends)
         inflight = _coerce_inflight(raw.pop("inflight", None))
@@ -307,6 +312,7 @@ class LaplacedConfig:
             model_footprint_mb=model_footprint_mb,
             model_parallel=model_parallel,
             model_kv_bytes_per_token=model_kv_bytes_per_token,
+            model_runtime_overhead=model_runtime_overhead,
             backends=backends,
             placement=placement,
             inflight=inflight,
@@ -334,6 +340,26 @@ def _coerce_int_map(value: Mapping | None, label: str) -> dict[str, int]:
                 f"laplaced config: [{label}] value for {key!r} must be an integer, got {raw!r}"
             )
         result[str(key)] = raw
+    return result
+
+
+def _coerce_fraction_map(value: Mapping | None, label: str) -> dict[str, float]:
+    if not value:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError(f"laplaced config: [{label}] must be a table")
+    result: dict[str, float] = {}
+    for key, raw in value.items():
+        if (
+            isinstance(raw, bool)
+            or not isinstance(raw, (int, float))
+            or not 0 <= raw <= 1
+        ):
+            raise ValueError(
+                f"laplaced config: [{label}] value for {key!r} "
+                f"must be a number between 0 and 1, got {raw!r}"
+            )
+        result[str(key)] = float(raw)
     return result
 
 

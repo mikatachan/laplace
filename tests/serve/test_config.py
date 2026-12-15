@@ -235,3 +235,27 @@ def test_inflight_table_parses(tmp_path):
 def test_inflight_validation(table, message):
     with pytest.raises(ValueError, match=message):
         LaplacedConfig.from_dict({"inflight": table})
+
+
+def test_runtime_overhead_defaults_to_empty():
+    assert LaplacedConfig.from_dict({}).model_runtime_overhead == {}
+
+
+def test_runtime_overhead_parsed_as_float():
+    config = LaplacedConfig.from_dict({"model_runtime_overhead": {"a/m": 0.03, "b/m": 1}})
+    assert config.model_runtime_overhead == {"a/m": 0.03, "b/m": 1.0}
+    assert isinstance(config.model_runtime_overhead["b/m"], float)
+
+
+@pytest.mark.parametrize("value", [-0.01, 1.01, 2, "0.05", True])
+def test_bad_runtime_overhead_rejected_on_toml_load(tmp_path, value):
+    path = tmp_path / "config.toml"
+    import json
+    path.write_text(f'[model_runtime_overhead]\nm = {json.dumps(value)}\n')
+    with pytest.raises(ValueError, match=r"\[model_runtime_overhead\].*must be"):
+        LaplacedConfig.from_toml_file(str(path))
+
+
+def test_runtime_overhead_key_resolves_bare_canonical_id():
+    config = LaplacedConfig.from_dict({"model_runtime_overhead": {"org/big-model": 0.03}})
+    assert config.canonical_model_id("big-model") == "org/big-model"

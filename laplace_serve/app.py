@@ -124,6 +124,7 @@ async def _on_startup(app: web.Application) -> None:
             | set(config.model_footprint_mb)
             | set(config.model_parallel)
             | set(config.model_kv_bytes_per_token)
+            | set(config.model_runtime_overhead)
         )
         if not model_ids and adapter.warm_catalog:
             app[CATALOG_WARM_TASK] = asyncio.create_task(

@@ -34,6 +34,7 @@ def build_components(
         footprint_overrides=dict(config.model_footprint_mb) or None,
         parallel_overrides=dict(config.model_parallel) or None,
         kv_bytes_per_token_overrides=dict(config.model_kv_bytes_per_token) or None,
+        runtime_overhead_overrides=dict(config.model_runtime_overhead) or None,
     )
     reaper = Reaper(adapter, keep_loaded=set(config.keep_loaded))
     broker = ContentionBroker(
