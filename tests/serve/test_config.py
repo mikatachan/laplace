@@ -256,34 +256,25 @@ def test_bad_runtime_overhead_rejected_on_toml_load(tmp_path, value):
         LaplacedConfig.from_toml_file(str(path))
 
 
-def test_runtime_overhead_key_resolves_bare_canonical_id():
-    config = LaplacedConfig.from_dict({"model_runtime_overhead": {"org/big-model": 0.03}})
-    assert config.canonical_model_id("big-model") == "org/big-model"
-
-
 @pytest.mark.parametrize("value", [False, 0, "", []])
 def test_falsy_non_table_runtime_overhead_rejected(value):
     with pytest.raises(ValueError, match=r"\[model_runtime_overhead\] must be a table"):
         LaplacedConfig.from_dict({"model_runtime_overhead": value})
 
 
-def test_bare_runtime_overhead_key_maps_to_unique_configured_key():
+def test_runtime_overhead_keys_kept_as_written():
     config = LaplacedConfig.from_dict({
         "model_context": {"org/big": 8192},
-        "model_runtime_overhead": {"big": 0.03, "unknown": 0.2},
+        "model_runtime_overhead": {"big": 0.03, "org/big": 0.05},
     })
-    assert config.model_runtime_overhead == {"org/big": 0.03, "unknown": 0.2}
-    # Ambiguous bare key stays as written.
-    ambiguous = LaplacedConfig.from_dict({
-        "model_context": {"a/m": 8192, "b/m": 8192},
-        "model_runtime_overhead": {"m": 0.03},
-    })
-    assert ambiguous.model_runtime_overhead == {"m": 0.03}
+    assert config.model_runtime_overhead == {"big": 0.03, "org/big": 0.05}
 
 
-def test_bare_and_full_runtime_overhead_keys_conflict():
-    with pytest.raises(ValueError, match=r"\[model_runtime_overhead\]"):
-        LaplacedConfig.from_dict({
-            "model_context": {"org/big": 8192},
-            "model_runtime_overhead": {"big": 0.03, "org/big": 0.05},
-        })
+def test_runtime_overhead_keys_do_not_change_request_resolution():
+    base = {"model_context": {"a/m": 8192}}
+    assert LaplacedConfig.from_dict(base).canonical_model_id("m") == "a/m"
+    config = LaplacedConfig.from_dict({**base, "model_runtime_overhead": {"b/m": 0.03}})
+    assert config.canonical_model_id("m") == "a/m"
+    # An overhead-only key is not a resolution target either.
+    only = LaplacedConfig.from_dict({"model_runtime_overhead": {"org/big-model": 0.03}})
+    assert only.canonical_model_id("big-model") == "big-model"

@@ -437,12 +437,10 @@ async def test_runtime_overhead_override_applies_per_model(tmp_path):
     # Default stays 10% of weights, with and without the table configured.
     assert (await baseline.load_cost("org/big", None)).overhead_mb == 100
     assert await configured.load_cost("org/other", 8192) == await baseline.load_cost("org/other", 8192)
-    # Canonical id, base id (":N" instance suffix) and bare id all resolve.
+    # Canonical id and base id (":N" instance suffix) both match.
     assert (await configured.load_cost("org/big", None)).overhead_mb == 30
     assert (await configured.load_cost("org/big:2", None)).overhead_mb == 30
-    canonical = config.canonical_model_id("big")
-    assert canonical == "org/big"
-    big = await configured.load_cost(canonical, 8192)
+    big = await configured.load_cost("org/big", 8192)
     assert big.overhead_mb == 30
     assert big.weights_mb == 1000
     assert big.kv_mb == (await baseline.load_cost("org/big", 8192)).kv_mb
@@ -465,6 +463,38 @@ async def test_bare_runtime_overhead_key_applies_to_full_request_id():
     for requested in ("org/big", "big", "org/big:2"):
         model = config.canonical_model_id(requested)
         assert (await adapter.load_cost(model, None)).overhead_mb == 30
+
+
+@pytest.mark.asyncio
+async def test_bare_runtime_overhead_key_applies_to_catalog_only_model(tmp_path):
+    catalog = [{"modelKey": "org/big", "path": "missing", "sizeBytes": 1000 * _MIB}]
+
+    async def fake_run(args, timeout):
+        assert args == ["ls", "--json"]
+        return 0, json.dumps(catalog), ""
+
+    adapter, _, _ = build_components(
+        LaplacedConfig.from_dict({"model_runtime_overhead": {"big": 0.03}})
+    )
+    adapter._models_dir = str(tmp_path)
+    adapter._run = fake_run
+    assert (await adapter.load_cost("org/big", None)).overhead_mb == 30
+    assert (await adapter.load_cost("org/big:2", None)).overhead_mb == 30
+
+
+@pytest.mark.asyncio
+async def test_exact_runtime_overhead_key_beats_bare_key(tmp_path):
+    catalog = [{"modelKey": "org/big", "path": "missing", "sizeBytes": 1000 * _MIB}]
+
+    async def fake_run(args, timeout):
+        return 0, json.dumps(catalog), ""
+
+    adapter, _, _ = build_components(LaplacedConfig.from_dict(
+        {"model_runtime_overhead": {"big": 0.03, "org/big": 0.05}}
+    ))
+    adapter._models_dir = str(tmp_path)
+    adapter._run = fake_run
+    assert (await adapter.load_cost("org/big", None)).overhead_mb == 50
 
 
 @pytest.mark.asyncio

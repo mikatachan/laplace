@@ -263,9 +263,12 @@ is lower or higher, set a fraction of weights between 0 and 1:
 "org/model" = 0.03
 ```
 
-Keys match like the other per-model tables (exact key, a bare id after the last
-`/`, and a `:N` instance suffix). Models without an entry keep 10%. A value that
-is not a number, is negative, or is above 1 is a config error. Lowering the
+At cost time laplace looks up the requested id, then that id without a `:N`
+instance suffix, then the bare name after its last `/`. The first match wins,
+so `"org/model"` beats `"model"` when both are set. This table never changes
+which model a request resolves to. Models without an entry keep 10%. A value
+that is not a number, is negative, or is above 1 is a config error, as is a
+non-table value. Lowering the
 fraction admits loads that the default would hold, so base it on a measured
 peak.
 

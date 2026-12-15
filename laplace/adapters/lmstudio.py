@@ -71,8 +71,7 @@ class LMStudioAdapter:
         self._parallel_overrides = self._normalize_overrides(parallel_overrides)
         self._kv_bytes_per_token_overrides = self._normalize_overrides(kv_bytes_per_token_overrides)
         self._runtime_overhead_overrides = {
-            self.base_id(key): float(value)
-            for key, value in (runtime_overhead_overrides or {}).items()
+            key: float(value) for key, value in (runtime_overhead_overrides or {}).items()
         }
         self._footprint_cache: dict[str, int | None] = {}
         self._models_dir = self._expand_home(models_dir or _DEFAULT_MODELS_DIR)
@@ -239,13 +238,18 @@ class LMStudioAdapter:
         return LoadCost(
             weights_mb=weights_mb,
             kv_mb=kv_mb,
-            overhead_mb=math.ceil(
-                weights_mb * self._runtime_overhead_overrides.get(base, _RUNTIME_OVERHEAD)
-            ),
+            overhead_mb=math.ceil(weights_mb * self._runtime_overhead(model_id, base)),
             context_length=context_length,
             parallel=parallel,
             estimate=tuple(estimate),
         )
+
+    def _runtime_overhead(self, model_id: str, base: str) -> float:
+        """Exact id, then base id, then the bare name after the last ``/``."""
+        for key in (model_id, base, base.rsplit("/", 1)[-1]):
+            if key in self._runtime_overhead_overrides:
+                return self._runtime_overhead_overrides[key]
+        return _RUNTIME_OVERHEAD
 
     async def _catalog_entry(self, model_id: str) -> dict | None:
         base = self.base_id(model_id)
