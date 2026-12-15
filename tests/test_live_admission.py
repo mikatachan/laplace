@@ -450,6 +450,24 @@ async def test_runtime_overhead_override_applies_per_model(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_bare_runtime_overhead_key_applies_to_full_request_id():
+    config = LaplacedConfig.from_dict({
+        "model_context": {"org/big": 8192},
+        "model_footprint_mb": {"org/big": 1000},
+        "model_runtime_overhead": {"big": 0.03},
+    })
+    adapter, _, _ = build_components(config)
+
+    async def no_catalog(args, timeout):
+        return 1, "", "offline"
+
+    adapter._run = no_catalog
+    for requested in ("org/big", "big", "org/big:2"):
+        model = config.canonical_model_id(requested)
+        assert (await adapter.load_cost(model, None)).overhead_mb == 30
+
+
+@pytest.mark.asyncio
 async def test_lmstudio_load_cost_resolves_hub_variant_directory(tmp_path):
     # Reproduces `lms ls --json` for gemma-4-26b: path and indexedModelIdentifier
     # are the hub id; the files live under the variant's real directory.

@@ -265,6 +265,14 @@ class LaplacedConfig:
                     f"laplaced config: [model_kv_bytes_per_token] value for {model_id!r} "
                     f"must be positive, got {value!r}"
                 )
+        model_runtime_overhead = _resolve_bare_keys(
+            model_runtime_overhead,
+            set(model_context)
+            | set(model_footprint_mb)
+            | set(model_parallel)
+            | set(model_kv_bytes_per_token),
+            "model_runtime_overhead",
+        )
 
         for origin, tier in origins.items():
             try:
@@ -344,7 +352,7 @@ def _coerce_int_map(value: Mapping | None, label: str) -> dict[str, int]:
 
 
 def _coerce_fraction_map(value: Mapping | None, label: str) -> dict[str, float]:
-    if not value:
+    if value is None:
         return {}
     if not isinstance(value, Mapping):
         raise ValueError(f"laplaced config: [{label}] must be a table")
@@ -360,6 +368,27 @@ def _coerce_fraction_map(value: Mapping | None, label: str) -> dict[str, float]:
                 f"must be a number between 0 and 1, got {raw!r}"
             )
         result[str(key)] = float(raw)
+    return result
+
+
+def _resolve_bare_keys(
+    table: dict[str, float], configured: set[str], label: str
+) -> dict[str, float]:
+    """Map a bare key to the one configured key ending in ``/<key>``.
+
+    Same rule as ``canonical_model_id``: an ambiguous or unmatched bare key is
+    kept as written.  Without this, a bare key never matches the canonical id
+    that requests resolve to.
+    """
+    result: dict[str, float] = {}
+    for key, value in table.items():
+        matches = [c for c in configured if "/" not in key and c.rsplit("/", 1)[-1] == key]
+        resolved = matches[0] if len(matches) == 1 else key
+        if resolved in result or (resolved != key and resolved in table):
+            raise ValueError(
+                f"laplaced config: [{label}] has both {key!r} and {resolved!r}"
+            )
+        result[resolved] = value
     return result
 
 
