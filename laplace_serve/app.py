@@ -18,6 +18,7 @@ from aiohttp import web
 from laplace.adapter import InferenceAdapter, ModelLoadError
 from laplace.adapters.lmstudio import LMStudioAdapter
 from laplace.broker import ContentionBroker
+from laplace.model_ids import resolve_model_table
 from laplace.reaper import Reaper
 
 from laplace_serve import origins
@@ -258,8 +259,14 @@ async def _governed_request(request: web.Request) -> web.StreamResponse:
     requested_model, stream = _extract_model_stream(body)
     model = config.canonical_model_id(requested_model)
     forwarded_body = _canonicalize_forwarded_model(body, requested_model, model)
-    ctx = config.model_context.get(model, config.default_context_length) if model else None
-    if (model and model not in config.model_context and config.unlisted_model_max_context
+    context_override = config.model_context.get(model) if model else None
+    if model and context_override is None and config.model_context:
+        context_override = resolve_model_table(config.model_context, model)
+        if context_override is None and isinstance(request.app[ADAPTER], LMStudioAdapter):
+            entry = await request.app[ADAPTER]._catalog_entry(model)
+            context_override = resolve_model_table(config.model_context, model, entry)
+    ctx = (context_override if context_override is not None else config.default_context_length) if model else None
+    if (model and context_override is None and config.unlisted_model_max_context
             and isinstance(request.app[ADAPTER], LMStudioAdapter)):
         ctx = await request.app[ADAPTER].max_context_length(model) or ctx
     allowance = _output_allowance(config, ctx, origin)

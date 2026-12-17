@@ -253,6 +253,12 @@ calculation: laplace multiplies it by context length and `[model_parallel]`, or
 by four when parallel is unconfigured. Include a suitable safety margin in the
 configured value.
 
+Per-model context, footprint, parallel and KV tables also try the request ID,
+its base ID and bare name, followed by those forms of the catalog model key
+and identifier when no existing table match is found. Existing context exact
+matches and adapter base matches retain precedence, including normalized key
+collisions. Non-table values for these tables are configuration errors.
+
 ### Per-model runtime overhead
 
 The overhead term defaults to 10% of weights. For a model whose measured peak

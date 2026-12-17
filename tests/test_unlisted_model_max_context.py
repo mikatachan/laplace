@@ -159,9 +159,12 @@ async def test_negative_cache_expires(monkeypatch, failure):
 
 
 @pytest.mark.asyncio
-async def test_flag_off_load_cost_retries_after_catalog_timeout(monkeypatch):
+async def test_flag_off_load_cost_retries_after_negative_ttl(monkeypatch):
+    import laplace.adapters.lmstudio as lmstudio
     adapter = LMStudioAdapter()
     calls = []
+    now = [100.0]
+    monkeypatch.setattr(lmstudio.time, "monotonic", lambda: now[0])
 
     async def run(args, timeout):
         calls.append(args)
@@ -171,12 +174,15 @@ async def test_flag_off_load_cost_retries_after_catalog_timeout(monkeypatch):
 
     monkeypatch.setattr(adapter, "_run", run)
     assert await adapter.load_cost("m", 8192) is None
+    assert await adapter.load_cost("m", 8192) is None
+    assert len(calls) == 1
+    now[0] += lmstudio._CATALOG_NEGATIVE_TTL_S + 0.1
     assert await adapter.load_cost("m", 8192) is not None
     assert calls == [["ls", "--json"], ["ls", "--json"]]
 
 
 @pytest.mark.asyncio
-async def test_flag_off_concurrent_catalog_misses_do_not_share_fetch(monkeypatch):
+async def test_flag_off_concurrent_catalog_misses_share_fetch(monkeypatch):
     adapter = LMStudioAdapter()
     entered, release = asyncio.Event(), asyncio.Event()
     calls = 0
@@ -184,8 +190,7 @@ async def test_flag_off_concurrent_catalog_misses_do_not_share_fetch(monkeypatch
     async def run(args, timeout):
         nonlocal calls
         calls += 1
-        if calls == 2:
-            entered.set()
+        entered.set()
         await release.wait()
         return 0, "[]", ""
 
@@ -193,11 +198,12 @@ async def test_flag_off_concurrent_catalog_misses_do_not_share_fetch(monkeypatch
     tasks = [asyncio.create_task(adapter.load_cost("m", 8192)) for _ in range(2)]
     try:
         await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.sleep(0)
     finally:
         release.set()
         results = await asyncio.gather(*tasks)
     assert results == [None, None]
-    assert calls == 2
+    assert calls == 1
 
 
 @pytest.mark.asyncio
@@ -334,3 +340,35 @@ async def test_warm_retry_cancelled_on_shutdown(monkeypatch):
         task = h.client.app[app_mod.CATALOG_WARM_TASK]
         await asyncio.wait_for(failed.wait(), 1)
     assert task.cancelled()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('contexts', 'expected'), [
+    ({'pub/name:2': 111, 'pub/name': 222, 'name': 333, 'cat/alias': 444}, 111),
+    ({'pub/name': 222, 'name': 333, 'cat/alias': 444}, 222),
+    ({'name': 333, 'cat/alias': 444}, 333),
+    ({'cat/alias': 444}, 444),
+    ({'alias': 555}, 555),
+    ({'cat/identifier': 666}, 666),
+    ({'identifier': 777}, 777),
+])
+async def test_request_context_table_resolution(monkeypatch, contexts, expected):
+    import laplace_serve.app as app_mod
+
+    adapter = LMStudioAdapter()
+    async def catalog(_):
+        return {'modelKey': 'cat/alias:3', 'identifier': 'cat/identifier:4'}
+    seen = []
+    async def route(request, origin, tier, model, stream, ctx, body, need_ctx):
+        seen.append(ctx)
+        return web.json_response({})
+    async def validate(_):
+        return True
+    monkeypatch.setattr(adapter, 'validate_model_ids', validate)
+    monkeypatch.setattr(adapter, '_catalog_entry', catalog)
+    monkeypatch.setattr(app_mod, '_route', route)
+    config = LaplacedConfig(reaper_sweep=False, model_context=contexts)
+    async with make_harness(upstream_app=web.Application(), config=config, adapter=adapter) as h:
+        resp = await h.client.post('/v1/completions', json={'model': 'pub/name:2'})
+        assert resp.status == 200
+    assert seen == [expected]

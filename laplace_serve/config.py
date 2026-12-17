@@ -328,7 +328,7 @@ class LaplacedConfig:
 
 
 def _coerce_int_map(value: Mapping | None, label: str) -> dict[str, int]:
-    if not value:
+    if value is None:
         return {}
     if not isinstance(value, Mapping):
         raise ValueError(f"laplaced config: [{label}] must be a table")
