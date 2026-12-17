@@ -26,19 +26,51 @@ def test_resolution_order(table, expected):
 @pytest.mark.parametrize('table', ['footprint', 'parallel', 'kv'])
 async def test_adapter_legacy_normalized_match_wins(table):
     overrides = {'pub/name': 10, 'pub/name:2': 20, 'name': 30}
+    if table == 'kv':
+        overrides = {key: value * 1024 for key, value in overrides.items()}
     kwargs = {f'{table}_overrides' if table != 'kv' else 'kv_bytes_per_token_overrides': overrides}
+    if table != 'footprint':
+        kwargs['footprint_overrides'] = {'pub/name': 100}
     adapter = LMStudioAdapter(**kwargs)
     async def catalog(_):
         return None
     adapter._catalog_entry = catalog
+    async def no_specs(*_):
+        return None
+    adapter._kv_specs = no_specs
     cost = await adapter.load_cost('pub/name:2', 1024)
     if table == 'footprint':
         assert cost.weights_mb == 20
     elif table == 'parallel':
-        assert cost is None  # no weight estimate
-        assert adapter._parallel_overrides['pub/name'] == 20
+        assert cost.parallel == 20
     else:
-        assert adapter._kv_bytes_per_token_overrides['pub/name'] == 20
+        assert cost.kv_mb == 80
+
+
+@pytest.mark.asyncio
+async def test_cold_uncatalogued_requests_bound_catalog_fetches(monkeypatch):
+    config = LaplacedConfig(model_context={'listed': 4096})
+    adapter = LMStudioAdapter()
+    assert not config.unlisted_model_max_context and not adapter.warm_catalog
+    now = [100.0]
+    monkeypatch.setattr('laplace.adapters.lmstudio.time.monotonic', lambda: now[0])
+    calls = []
+
+    async def run(args, timeout):
+        calls.append(args)
+        return 0, '[]', ''
+
+    adapter._run = run
+    for _ in range(5):
+        model = 'remote/missing'
+        value = resolve_model_table(config.model_context, model)
+        if value is None:
+            value = resolve_model_table(config.model_context, model, await adapter._catalog_entry(model))
+        assert value is None
+    assert calls == [['ls', '--json']]
+    now[0] += 5.1
+    assert await adapter._catalog_entry(model) is None
+    assert calls == [['ls', '--json'], ['ls', '--json']]
 
 
 @pytest.mark.asyncio

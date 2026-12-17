@@ -159,9 +159,12 @@ async def test_negative_cache_expires(monkeypatch, failure):
 
 
 @pytest.mark.asyncio
-async def test_flag_off_load_cost_retries_after_catalog_timeout(monkeypatch):
+async def test_flag_off_load_cost_retries_after_negative_ttl(monkeypatch):
+    import laplace.adapters.lmstudio as lmstudio
     adapter = LMStudioAdapter()
     calls = []
+    now = [100.0]
+    monkeypatch.setattr(lmstudio.time, "monotonic", lambda: now[0])
 
     async def run(args, timeout):
         calls.append(args)
@@ -171,12 +174,15 @@ async def test_flag_off_load_cost_retries_after_catalog_timeout(monkeypatch):
 
     monkeypatch.setattr(adapter, "_run", run)
     assert await adapter.load_cost("m", 8192) is None
+    assert await adapter.load_cost("m", 8192) is None
+    assert len(calls) == 1
+    now[0] += lmstudio._CATALOG_NEGATIVE_TTL_S + 0.1
     assert await adapter.load_cost("m", 8192) is not None
     assert calls == [["ls", "--json"], ["ls", "--json"]]
 
 
 @pytest.mark.asyncio
-async def test_flag_off_concurrent_catalog_misses_do_not_share_fetch(monkeypatch):
+async def test_flag_off_concurrent_catalog_misses_share_fetch(monkeypatch):
     adapter = LMStudioAdapter()
     entered, release = asyncio.Event(), asyncio.Event()
     calls = 0
@@ -184,8 +190,7 @@ async def test_flag_off_concurrent_catalog_misses_do_not_share_fetch(monkeypatch
     async def run(args, timeout):
         nonlocal calls
         calls += 1
-        if calls == 2:
-            entered.set()
+        entered.set()
         await release.wait()
         return 0, "[]", ""
 
@@ -193,11 +198,12 @@ async def test_flag_off_concurrent_catalog_misses_do_not_share_fetch(monkeypatch
     tasks = [asyncio.create_task(adapter.load_cost("m", 8192)) for _ in range(2)]
     try:
         await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.sleep(0)
     finally:
         release.set()
         results = await asyncio.gather(*tasks)
     assert results == [None, None]
-    assert calls == 2
+    assert calls == 1
 
 
 @pytest.mark.asyncio
