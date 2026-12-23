@@ -19,6 +19,12 @@ from laplace_serve.config import LaplacedConfig
 
 log = logging.getLogger(__name__)
 
+# launchd SIGKILLs the job 5 s after SIGTERM (launchctl print: exit timeout = 5).
+# aiohttp's default shutdown_timeout of 60 s waits for in-flight requests past
+# that, so every kickstart ended in SIGKILL with cleanup unrun (card dad0389f).
+# Shut down inside the window instead; long requests are cut either way.
+SHUTDOWN_TIMEOUT_S = 3.0
+
 
 def build_components(
     config: LaplacedConfig,
@@ -89,7 +95,13 @@ def main(argv: list[str] | None = None) -> None:
     log.info(
         "laplaced starting on %s:%s -> upstream %s", config.bind, config.port, config.upstream
     )
-    web.run_app(app, host=config.bind, port=config.port, print=None)
+    web.run_app(
+        app,
+        host=config.bind,
+        port=config.port,
+        print=None,
+        shutdown_timeout=SHUTDOWN_TIMEOUT_S,
+    )
 
 
 if __name__ == "__main__":

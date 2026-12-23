@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import heapq
 import logging
+import time
 from typing import Awaitable, Callable, Optional
 
 from laplace.adapter import InferenceAdapter, LoadCost, LoadedModel
@@ -25,6 +26,13 @@ ABANDON_POLL_S = 1.0
 # in the GLM canary, 2026-11-15 03:32) so a replace never reloads smaller, and
 # skips ~18 s reloads (3 s unload + 15 s load) for small gains.
 REPLACE_MIN_GAIN_MB = 2048
+# A parked admission re-evaluates on every wake, and each pass logged a
+# decision=queue line: ~6k lines per request in laplaced.log (card 20039eea).
+# Queue lines are logged per model only when the reason (with its shortfall
+# bucket and blocked set) changes, or once per QUEUE_LOG_INTERVAL_S; the next
+# line carries suppressed=<count>.
+QUEUE_LOG_INTERVAL_S = 60.0
+QUEUE_LOG_SHORTFALL_BUCKET_MB = 2048
 
 
 class ContentionBroker:
@@ -73,6 +81,9 @@ class ContentionBroker:
         self._fit_context = fit_context
         self._measured_eviction = measured_eviction
         self._best_effort = best_effort
+        self._clock = time.monotonic
+        # model -> (reason key, last logged at, suppressed since then)
+        self._queue_log: dict[str, tuple[tuple, float, int]] = {}
         self._reaper.set_broker(self)
 
     @property
@@ -168,6 +179,8 @@ class ContentionBroker:
                     allow_replace=self._best_effort and not replace_used,
                 )
                 queued_for_unload = decision is None and self._reaper.is_unloading(model_id)
+                if decision is not None:
+                    self._queue_log.pop(model_id, None)
                 if decision == "admit":
                     self._wake()
                     return "admit", context_length
@@ -206,7 +219,7 @@ class ContentionBroker:
             async with self._lock:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
-                    return "backpressure", None
+                    return self._backpressure(model_id)
                 if queued_for_unload and not self._reaper.is_unloading(model_id):
                     # The unload ended before we parked, so its wake found no
                     # waiter. Re-evaluate now instead of waiting for another.
@@ -228,7 +241,7 @@ class ContentionBroker:
             except asyncio.TimeoutError:
                 async with self._lock:
                     self._remove_waiter(entry)
-                return "backpressure", None
+                return self._backpressure(model_id)
             except asyncio.CancelledError:
                 # The admit() task was cancelled while parked on the heap. Without
                 # this cleanup the entry lingers in self._waiters until a later
@@ -273,6 +286,38 @@ class ContentionBroker:
                 raise asyncio.TimeoutError
             await asyncio.wait({fut}, timeout=min(ABANDON_POLL_S, left))
         return False
+
+    def _log_queue(self, level: int, model_id: str, key: tuple, msg: str, *args) -> None:
+        """Log a decision=queue line unless the same reason was logged recently.
+
+        ``key`` names the reason (and shortfall bucket and blocked set where
+        known). A line is emitted when ``key`` differs from the model's last
+        logged key, or QUEUE_LOG_INTERVAL_S after it; otherwise it is counted
+        and the count is appended to the next emitted line as suppressed=N.
+        """
+        now = self._clock()
+        last = self._queue_log.get(model_id)
+        if last is not None and last[0] == key and now - last[1] < QUEUE_LOG_INTERVAL_S:
+            self._queue_log[model_id] = (last[0], last[1], last[2] + 1)
+            return
+        suppressed = last[2] if last is not None else 0
+        if suppressed:
+            msg += " suppressed=%s"
+            args = (*args, suppressed)
+        log.log(level, msg, *args)
+        self._queue_log[model_id] = (key, now, 0)
+
+    def _backpressure(self, model_id: str) -> tuple[str, None]:
+        """End a wait with backpressure, naming the last queue reason logged."""
+        last = self._queue_log.pop(model_id, None)
+        log.info(
+            "laplace.broker: load decision model=%s decision=backpressure "
+            "last_queue_reason=%s suppressed=%s",
+            model_id,
+            "/".join(str(part) for part in last[0]) if last else "-",
+            last[2] if last else 0,
+        )
+        return "backpressure", None
 
     def _abandon(self, model_id: str, stage: str) -> tuple[str, None]:
         log.info(
@@ -463,7 +508,10 @@ class ContentionBroker:
             )
             return ("admit", required_ctx)
         if covered == "wait":
-            log.info(
+            self._log_queue(
+                logging.INFO,
+                model_id,
+                ("pending-load-at-smaller-context", required_ctx),
                 "laplace.broker: load decision model=%s ctx=%s decision=queue "
                 "reason=pending-load-at-smaller-context",
                 model_id,
@@ -501,18 +549,27 @@ class ContentionBroker:
             # A resident instance below the need cannot serve this job, and a
             # second instance would be refused as a duplicate load. Wait for
             # the reaper's idle unload; it wakes this queue.
-            log.info(
+            resident_ctx = [
+                entry.context_length for entry in entries if self._same_model(model_id, entry.id)
+            ]
+            self._log_queue(
+                logging.INFO,
+                model_id,
+                ("resident-at-smaller-context", need_context, tuple(resident_ctx)),
                 "laplace.broker: load decision model=%s need_ctx=%s decision=queue "
                 "reason=resident-at-smaller-context resident_ctx=%s",
                 model_id,
                 need_context,
-                [entry.context_length for entry in entries if self._same_model(model_id, entry.id)],
+                resident_ctx,
             )
             return None
 
         cost = await self._adapter.load_cost(model_id, context_length)
         if cost is None:
-            log.warning(
+            self._log_queue(
+                logging.WARNING,
+                model_id,
+                ("cost-unknown", context_length),
                 "laplace.broker: load decision model=%s ctx=%s decision=queue "
                 "reason=cost-unknown (no catalog size or footprint table entry)",
                 model_id,
@@ -522,7 +579,10 @@ class ContentionBroker:
         if snapshot is None:
             snapshot = await self._live_available(entries, resident, context_length)
         if snapshot is None:
-            log.warning(
+            self._log_queue(
+                logging.WARNING,
+                model_id,
+                ("headroom-unreadable",),
                 "laplace.broker: load decision model=%s cost_mb=%s decision=queue "
                 "reason=headroom-unreadable",
                 model_id,
@@ -536,7 +596,18 @@ class ContentionBroker:
         def note(decision: str, **extra) -> None:
             if need_context:
                 extra = {"configured_ctx": context_length, "need_ctx": need_context, **extra}
-            log.info(
+            emit = log.info
+            if decision == "queue":
+                key = (
+                    "shortfall",
+                    extra["shortfall_mb"] // QUEUE_LOG_SHORTFALL_BUCKET_MB,
+                    extra["blocked"],
+                )
+
+                def emit(msg, *args):
+                    self._log_queue(logging.INFO, model_id, key, msg, *args)
+
+            emit(
                 "laplace.broker: load decision model=%s ctx=%s parallel=%s cost_mb=%s "
                 "(weights=%s kv=%s overhead=%s) headroom_mb=%s inflight_reserve_mb=%s "
                 "pending_mb=%s available_mb=%s basis=%s decision=%s%s",
@@ -582,6 +653,13 @@ class ContentionBroker:
             entry for entry in entries
             if entry.id in evictable_ids and not self._is_busy(entry)
         ]
+        # Why each resident that is not a victim cannot be evicted (card
+        # 0c7b7338): reaper-ineligible, or one of the _busy_reason values.
+        blocked = ",".join(
+            f"{entry.id}:{self._blocked_reason(entry, entries)}"
+            for entry in entries
+            if entry not in evictable
+        ) or "-"
         # Credit idle victims with weights + overhead only: KV they no longer
         # hold is not counted, so eviction is chosen only when it surely helps.
         credit = 0
@@ -590,7 +668,7 @@ class ContentionBroker:
             if victim is not None:
                 credit += victim.weights_mb + victim.overhead_mb
         if not allow_evict:
-            note("queue", shortfall_mb=shortfall, evictable_credit_mb=credit)
+            note("queue", shortfall_mb=shortfall, evictable_credit_mb=credit, blocked=blocked)
             return None
         if credit >= shortfall:
             note("evict", shortfall_mb=shortfall, evictable_credit_mb=credit)
@@ -601,7 +679,7 @@ class ContentionBroker:
             # live headroom. Same victims as above: idle, managed, unreserved.
             note("evict-measured", shortfall_mb=shortfall, evictable_credit_mb=credit)
             return ("evict", shortfall, priority, True)
-        note("queue", shortfall_mb=shortfall, evictable_credit_mb=credit)
+        note("queue", shortfall_mb=shortfall, evictable_credit_mb=credit, blocked=blocked)
         return None
 
     def _idle_smaller_copy(
@@ -737,7 +815,10 @@ class ContentionBroker:
         """
         if not self._reaper.is_unloading(model_id):
             return False
-        log.info(
+        self._log_queue(
+            logging.INFO,
+            model_id,
+            ("unload-in-progress", context_length),
             "laplace.broker: load decision model=%s ctx=%s decision=queue "
             "reason=unload-in-progress",
             model_id,
@@ -788,13 +869,38 @@ class ContentionBroker:
         return total, tuple(estimate)
 
     def _is_busy(self, entry: LoadedModel) -> bool:
+        return self._busy_reason(entry) is not None
+
+    def _blocked_reason(self, entry: LoadedModel, entries: list[LoadedModel]) -> str:
+        """Why a resident is not an eviction victim, for the blocked= field."""
+        reason = self._busy_reason(entry)
+        if reason is not None:
+            return reason
+        # The reaper skips every instance of a base while any one of them is
+        # in flight (Reaper._base_in_flight).
+        if any(
+            self._reaper.in_flight(other.id) > 0
+            for other in entries
+            if other.id != entry.id and self._same_model(entry.id, other.id)
+        ):
+            return "busy-sibling"
+        return "ineligible"
+
+    def _busy_reason(self, entry: LoadedModel) -> str | None:
+        """Why ``entry`` counts as busy, or None when idle.
+
+        ``busy-sibling`` and ``sibling-reserved`` are the base-wide rules: a
+        request on another instance of the same base keeps this one busy.
+        """
         if self._reaper.in_flight(entry.id) > 0:
-            return True
+            return "in-flight"
         if self._reaper.in_flight(self._adapter.base_id(entry.id)) > 0:
-            return True
+            return "busy-sibling"
         if self._is_reserved(entry.id):
-            return True
-        return Reaper.reported_busy(entry)
+            return "reserved" if entry.id in self._reserved else "sibling-reserved"
+        if Reaper.reported_busy(entry):
+            return "reported-busy"
+        return None
 
     def _covered_by_existing(
         self, model_id: str, context_length: int | None, entries: list[LoadedModel]
