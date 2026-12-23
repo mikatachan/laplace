@@ -21,6 +21,9 @@ DEFAULT_MAX_CONCURRENT_LMS = 2
 # How often a parked admission checks ``abandoned`` (same cadence as the proxy's
 # disconnect watch, laplace_serve/proxy.py DISCONNECT_POLL_S).
 ABANDON_POLL_S = 1.0
+# wake_on_state_change: the head waiter's re-evaluation interval when no
+# broker event arrives (memory freed outside laplace, a load completing).
+DEFAULT_BACKSTOP_S = 5.0
 # best_effort replace: unload an idle smaller copy only when the context the
 # capacity cap predicts after the unload costs at least this much more than the
 # copy. Covers the headroom drift measured between turns (largest drop 1738 MB
@@ -71,6 +74,8 @@ class ContentionBroker:
         measured_eviction: bool = False,
         best_effort: bool = False,
         fail_unknown_model: bool = False,
+        wake_on_state_change: bool = False,
+        backstop_s: float | None = DEFAULT_BACKSTOP_S,
     ):
         """``headroom_mb`` enables live-memory admission: a cold load must fit
         in the live headroom it returns, after reserving KV growth for busy
@@ -90,15 +95,31 @@ class ContentionBroker:
         no footprint table entry), check the catalog once per admission,
         outside the lock: when a fresh listing succeeds without it, end the
         admission at once with ``("unknown-model", None)`` instead of queueing
-        until the timeout. An inconclusive listing queues as before."""
+        until the timeout. An inconclusive listing queues as before.
+        ``wake_on_state_change`` (card 8db14549): a parked waiter is woken
+        once per broker state change (done, notify_freed, wake_waiter, an
+        admit) and never by another parked waiter; every ``backstop_s`` the
+        head waiter re-evaluates anyway. Off keeps the old re-park wake,
+        under which two parked waiters of one tier wake each other in a
+        tight loop."""
         self._adapter = adapter
         self._reaper = reaper
         self._budget_override = budget_mb
         self._timeout = timeout_s
         self._max_concurrent = max(1, int(max_concurrent_lms))
         self._lock = asyncio.Lock()
-        self._waiters: list[tuple[int, int, asyncio.Future]] = []
+        # Entries are (tier, counter, generation evaluated under, future).
+        self._waiters: list[tuple[int, int, int, asyncio.Future]] = []
         self._counter = 0
+        # Bumped on every state change that can let a parked waiter in: a
+        # release (done), freed memory (notify_freed), an unload exit
+        # (wake_waiter) and an admit (its reservation can be ridden by a
+        # same-model waiter). A waiter that already evaluated under the
+        # current generation is not woken again until it changes.
+        self._gen = 0
+        self._wake_gen = wake_on_state_change
+        self._backstop_s = backstop_s if backstop_s and backstop_s > 0 else None
+        self._last_backstop = float("-inf")
         self._reserved: dict[str, int] = {}
         self._budget_cache: int | None = None
         self._footprint_cache: dict[str, int | None] = {}
@@ -221,6 +242,9 @@ class ContentionBroker:
             if abandoned is not None and abandoned():
                 return self._abandon(model_id, "before-evaluation")
             async with self._lock:
+                # Snapshot before evaluating: a state change during the
+                # evaluation's awaits must not count as already seen.
+                eval_gen = self._gen
                 decision = await self._try_admit(
                     model_id,
                     tier,
@@ -239,10 +263,10 @@ class ContentionBroker:
                     # Admit, evict or replace: the next queue line starts fresh.
                     state.key = None
                 if decision == "admit":
-                    self._wake()
+                    self._state_changed()
                     return "admit", context_length
                 if isinstance(decision, tuple) and decision[0] == "admit":
-                    self._wake()
+                    self._state_changed()
                     return "admit", decision[1]
                 if isinstance(decision, tuple) and decision[0] == "check-catalog":
                     check_catalog = True
@@ -294,17 +318,42 @@ class ContentionBroker:
             async with self._lock:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
+                    if self._wake_gen:
+                        # Pass on a wake this admission may hold.
+                        self._wake()
                     return self._backpressure(model_id)
                 if queued_for_unload and not self._reaper.is_unloading(model_id):
                     # The unload ended before we parked, so its wake found no
                     # waiter. Re-evaluate now instead of waiting for another.
                     continue
+                if self._wake_gen and eval_gen != self._gen:
+                    # State changed while this evaluation ran: its wake found
+                    # no parked entry for us. Re-evaluate instead of parking,
+                    # with eviction allowed again as after any wake.
+                    evicted_this_cycle = False
+                    continue
                 fut = loop.create_future()
                 self._counter += 1
-                entry = (int(tier), self._counter, fut)
+                entry = (int(tier), self._counter, eval_gen, fut)
                 heapq.heappush(self._waiters, entry)
-                if self._waiters and self._waiters[0] is not entry:
+                if self._wake_gen:
+                    # Pass on the wake this admission may have consumed, but
+                    # only to a waiter that has not seen the current state:
+                    # two parked waiters must not wake each other in a loop.
                     self._wake()
+                elif self._waiters and self._waiters[0] is not entry:
+                    self._wake()
+
+            if self._wake_gen:
+                outcome = await self._park_generation(entry, deadline, abandoned)
+                if outcome == "abandoned":
+                    return self._abandon(model_id, "while-queued")
+                if outcome == "timeout":
+                    return self._backpressure(model_id)
+                # Woken by a state change, or the head's backstop: evaluate.
+                evicted_this_cycle = False
+                woken = True
+                continue
 
             try:
                 if abandoned is None:
@@ -343,6 +392,75 @@ class ContentionBroker:
                 raise
             evicted_this_cycle = False
             woken = True
+
+    async def _park_generation(
+        self,
+        entry: tuple[int, int, int, asyncio.Future],
+        deadline: float,
+        abandoned: Callable[[], bool] | None,
+    ) -> str:
+        """Park ``entry`` (wake_on_state_change). Returns woken, backstop,
+        timeout or abandoned; for the last three the entry is off the heap and
+        any wake that reached it was passed on."""
+        loop = asyncio.get_running_loop()
+        fut = entry[3]
+        next_backstop = (
+            loop.time() + self._backstop_s if self._backstop_s is not None else None
+        )
+        try:
+            while True:
+                if fut.done():
+                    return "woken"
+                now = loop.time()
+                if now >= deadline:
+                    async with self._lock:
+                        self._remove_waiter(entry)
+                        self._wake()
+                    return "timeout"
+                if abandoned is not None and abandoned():
+                    async with self._lock:
+                        self._remove_waiter(entry)
+                    # _abandon passes on any wake.
+                    return "abandoned"
+                if next_backstop is not None and now >= next_backstop:
+                    async with self._lock:
+                        now = loop.time()
+                        if fut.done():
+                            return "woken"
+                        live = [e for e in self._waiters if not e[3].done()]
+                        # One backstop evaluation per interval broker-wide:
+                        # once the head leaves, the next waiter must not
+                        # count as head for the same tick.
+                        is_head = bool(live) and min(live) is entry
+                        if is_head and now - self._last_backstop >= self._backstop_s:
+                            self._last_backstop = now
+                            self._remove_waiter(entry)
+                            return "backstop"
+                    if is_head:
+                        # Another waiter used this interval: retry when it ends.
+                        next_backstop = self._last_backstop + self._backstop_s
+                    else:
+                        next_backstop = now + self._backstop_s
+                    now = loop.time()
+                step = deadline - now
+                if next_backstop is not None:
+                    step = min(step, next_backstop - now)
+                if abandoned is not None:
+                    step = min(step, ABANDON_POLL_S)
+                await asyncio.wait({fut}, timeout=max(step, 0))
+        except asyncio.CancelledError:
+            # Same cleanup as the legacy path; asyncio.wait never cancels fut.
+            while True:
+                try:
+                    async with self._lock:
+                        self._remove_waiter(entry)
+                        if not fut.done():
+                            fut.cancel()
+                        self._wake()
+                    break
+                except asyncio.CancelledError:
+                    continue
+            raise
 
     @staticmethod
     async def _park_or_abandon(
@@ -431,7 +549,7 @@ class ContentionBroker:
                             self._reserved.pop(model_id, None)
                             self._reserved_ctx.pop(model_id, None)
                         released = True
-                    self._wake()
+                    self._state_changed()
                 return
             except asyncio.CancelledError:
                 if released:
@@ -442,23 +560,43 @@ class ContentionBroker:
         if freed_mb is not None:
             log.info("laplace.broker: notify_freed(%s MB)", freed_mb)
         async with self._lock:
-            self._wake()
+            self._state_changed()
 
     def wake_waiter(self) -> None:
         """Wake the head waiter from synchronous code (the reaper's unload exit).
 
         The heap is only mutated in synchronous stretches, so this needs no lock.
         """
+        self._state_changed()
+
+    def _state_changed(self) -> None:
+        """Record a state change that may admit a parked waiter, and wake one."""
+        self._gen += 1
         self._wake()
 
     def _wake(self) -> None:
-        while self._waiters:
-            _, _, fut = heapq.heappop(self._waiters)
-            if not fut.done():
-                fut.set_result(None)
-                return
+        """Wake the first waiter, in priority order, that has not evaluated
+        under the current generation. With none, wake nobody. With
+        wake_on_state_change off: the first live waiter, as before."""
+        if not self._wake_gen:
+            while self._waiters:
+                fut = heapq.heappop(self._waiters)[3]
+                if not fut.done():
+                    fut.set_result(None)
+                    return
+            return
+        live = [entry for entry in self._waiters if not entry[3].done()]
+        if len(live) != len(self._waiters):
+            heapq.heapify(live)
+            self._waiters = live
+        stale = [entry for entry in live if entry[2] < self._gen]
+        if not stale:
+            return
+        entry = min(stale)
+        self._remove_waiter(entry)
+        entry[3].set_result(None)
 
-    def _remove_waiter(self, entry: tuple[int, int, asyncio.Future]) -> None:
+    def _remove_waiter(self, entry: tuple[int, int, int, asyncio.Future]) -> None:
         try:
             self._waiters.remove(entry)
         except ValueError:

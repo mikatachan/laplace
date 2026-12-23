@@ -416,6 +416,25 @@ request's `last_queue_reason=`. On SIGTERM laplaced shuts down within 3 s
 (`shutdown_timeout`), inside launchd's 5 s exit timeout; requests still
 running are cut.
 
+### Opt-in: wake queued requests only on a state change
+
+`wake_on_state_change = true` (off by default). Without it, a queued request
+that evaluates and fails wakes the head of the queue as it parks, so two
+queued requests of one tier wake each other in a tight loop: each pass is an
+`lms ps` call plus a `vm_stat` read (about 20k evaluations in 0.5 s for two
+parked requests in the test probe). With the flag, the broker counts state
+changes that can let a queued request in: a request finishing, memory freed
+by an unload, an unload ending, and an admit (a same-model request can ride
+the new pending load). A request records the count it evaluated under. A wake
+goes to the first request in priority order that has not evaluated since the
+last change, or to nobody; a change that lands while a request is evaluating
+makes it evaluate again instead of parking. A request that leaves the queue
+(timeout, abandon, cancel, unknown model) passes on a wake it held. Changes
+laplaced is not told about (memory freed by another process, a load
+completing on its own) are caught by a backstop: every `waiter_backstop_s`
+(default 5) the head of the queue evaluates once. Rollback: remove the line
+and restart laplaced.
+
 ### Opt-in: cancel a queued admission when its client disconnects
 
 `cancel_admission_on_disconnect = true` (off by default). aiohttp does not

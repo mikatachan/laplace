@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import tomllib
 from collections.abc import Iterable, Mapping
@@ -93,6 +94,13 @@ class LaplacedConfig:
     # the id when a fresh catalog listing succeeds without it, instead of
     # queueing as cost-unknown until admit_timeout_s.
     fail_unknown_model: bool = False
+    # Opt-in: a queued request is woken once per broker state change (a
+    # release, freed memory, an unload exit, an admit), never by another
+    # queued request; the head of the queue re-evaluates every
+    # waiter_backstop_s anyway. Off keeps the old wake, under which two
+    # queued requests of one tier re-evaluate each other in a tight loop.
+    wake_on_state_change: bool = False
+    waiter_backstop_s: float = 5.0
     # Opt-in, needs fit_context_admission: estimate message text by per-word
     # token costs measured offline instead of one token per byte.
     fit_context_word_estimate: bool = False
@@ -217,6 +225,7 @@ class LaplacedConfig:
             "measured_eviction",
             "fit_context_best_effort",
             "fail_unknown_model",
+            "wake_on_state_change",
             "fit_context_word_estimate",
             "adopt_resident_on_start",
             "cancel_admission_on_disconnect",
@@ -233,6 +242,14 @@ class LaplacedConfig:
                 "laplaced config: fail_unknown_model needs live_memory_admission; "
                 "it has no effect without it"
             )
+        backstop = raw.get("waiter_backstop_s", 5.0)
+        if (
+            isinstance(backstop, bool)
+            or not isinstance(backstop, (int, float))
+            or not math.isfinite(backstop)
+            or backstop <= 0
+        ):
+            raise ValueError("laplaced config: waiter_backstop_s must be a positive number")
         margin = raw.get("file_cache_reclaim_margin", 0.05)
         if (
             isinstance(margin, bool)
