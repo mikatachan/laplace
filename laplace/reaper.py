@@ -172,7 +172,10 @@ class Reaper:
         is skipped: two evictions that picked the same victim from their own
         snapshots run one unload, and only that one is credited. The check and
         the claim have no await between them. ``claimed``: the caller already
-        holds this base's unloading mark (unload_for_replace).
+        holds this base's unloading mark (unload_for_replace), and with the
+        flag on no other unload can take it while it is held. The flag also
+        re-checks residency after the claim, for a victim whose earlier unload
+        already finished (stale snapshot).
         """
         base_id = self.adapter.base_id(model_id)
         if self._is_loading(model_id) or self._base_in_flight(model_id):
@@ -195,9 +198,35 @@ class Reaper:
             return False
         done = self._claim_unloading(base_id)
         try:
+            if self._refuse_double_unload and not await self._still_resident(model_id):
+                # Victim picked from a snapshot taken before another unload of
+                # it finished. The mark is held across the probe, so a
+                # concurrent unload is still refused while it runs.
+                log.info(
+                    "laplace.reaper: skip unload of %s (%s): no longer resident",
+                    model_id,
+                    reason,
+                )
+                return False
             return await self.adapter.force_unload(model_id, reason=reason)
         finally:
             self._release_unloading(base_id, done)
+
+    async def _still_resident(self, model_id: str) -> bool:
+        """Fresh list_loaded() check: is ``model_id`` still loaded?
+
+        An instance id must be listed exactly; a base id counts while any of
+        its instances is listed, as force_unload of a base id unloads them.
+        An empty or failed listing reads as not resident, so the unload is
+        skipped rather than run blind.
+        """
+        base_id = self.adapter.base_id(model_id)
+        for entry in await self.adapter.list_loaded():
+            if entry.id == model_id:
+                return True
+            if model_id == base_id and self.adapter.base_id(entry.id) == base_id:
+                return True
+        return False
 
     def _claim_unloading(self, base_id: str) -> asyncio.Event:
         self._unloading[base_id] = self._unloading.get(base_id, 0) + 1

@@ -446,8 +446,12 @@ unload is already unloading: the second eviction moves on to its next victim,
 or reports that it freed nothing, and its request waits for the first unload's
 wake. Trade-off: a second eviction that would have counted the shared unload
 may now unload a different idle model instead. The log shows
-`skip unload of <id> (<reason>): already unloading`. Rollback: remove the line
-and restart laplaced.
+`skip unload of <id> (<reason>): already unloading`. The flag also covers an
+unload that does not overlap: before `lms unload`, a fresh `lms ps` must still
+list the model (an instance id exactly, a base id by any of its instances),
+otherwise the log shows `skip unload of <id> (<reason>): no longer resident`.
+This costs one `lms ps` per reaper unload, and a failed `lms ps` skips the
+unload. Rollback: remove the line and restart laplaced.
 
 ### Opt-in: cancel a queued admission when its client disconnects
 
