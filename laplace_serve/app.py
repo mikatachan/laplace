@@ -374,6 +374,16 @@ async def _forward_axis(
                 # aiohttp treats a ConnectionError from a handler as a premature
                 # client disconnection and drops the connection quietly.
                 raise ConnectionResetError("downstream client disconnected")
+            if admission.decision == "unknown-model":
+                return web.json_response(
+                    {
+                        "error": (
+                            f"unknown model {model}: not in the LM Studio catalog "
+                            "and no footprint table entry"
+                        )
+                    },
+                    status=404,
+                )
             if not admission.proxy:
                 return web.json_response(
                     {"error": "inference pool at capacity, retry later"},

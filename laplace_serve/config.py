@@ -89,6 +89,11 @@ class LaplacedConfig:
     # smaller resident copy of the same model at once instead of waiting for
     # the reaper's idle unload.
     fit_context_best_effort: bool = False
+    # Opt-in, needs live_memory_admission: a request for a model with no
+    # catalog size and no footprint table entry gets an immediate 404 naming
+    # the id when a fresh catalog listing succeeds without it, instead of
+    # queueing as cost-unknown until admit_timeout_s.
+    fail_unknown_model: bool = False
     # Opt-in: a queued request is woken once per broker state change (a
     # release, freed memory, an unload exit, an admit), never by another
     # queued request; the head of the queue re-evaluates every
@@ -219,6 +224,7 @@ class LaplacedConfig:
             "unlisted_model_max_context",
             "measured_eviction",
             "fit_context_best_effort",
+            "fail_unknown_model",
             "wake_on_state_change",
             "fit_context_word_estimate",
             "adopt_resident_on_start",
@@ -230,6 +236,11 @@ class LaplacedConfig:
         if isinstance(min_output, bool) or not isinstance(min_output, int) or min_output <= 0:
             raise ValueError(
                 "laplaced config: fit_context_min_output_tokens must be a positive integer"
+            )
+        if raw.get("fail_unknown_model") and not raw.get("live_memory_admission"):
+            log.warning(
+                "laplaced config: fail_unknown_model needs live_memory_admission; "
+                "it has no effect without it"
             )
         backstop = raw.get("waiter_backstop_s", 5.0)
         if (

@@ -25,8 +25,9 @@ _sleep = asyncio.sleep
 class Admission:
     """Outcome of the admission decision for one request.
 
-    ``decision`` is one of admit, backpressure, fail-open, or abandoned.
-    ``proxy`` is False for backpressure and abandoned (the client is gone);
+    ``decision`` is one of admit, backpressure, fail-open, abandoned, or
+    unknown-model (fail_unknown_model: the model is not in the catalog).
+    ``proxy`` is False for backpressure, unknown-model and abandoned (the client is gone);
     admit and fail-open both forward upstream (fail-open forwards ungoverned).
     """
 
@@ -35,7 +36,7 @@ class Admission:
 
     @property
     def proxy(self) -> bool:
-        return self.decision not in ("backpressure", "abandoned")
+        return self.decision not in ("backpressure", "abandoned", "unknown-model")
 
 
 @asynccontextmanager
@@ -117,6 +118,10 @@ async def govern(
 
         if decision == "abandoned":
             yield Admission("abandoned", waited())
+            return
+
+        if decision == "unknown-model":
+            yield Admission("unknown-model", waited())
             return
 
         if decision != "admit":
