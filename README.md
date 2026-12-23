@@ -436,12 +436,13 @@ started. Rollback: remove the line and restart laplaced.
 Without it, a request for a model that has no catalog size (`lms ls`) and no
 `[model_footprint_mb]` entry queues with `reason=cost-unknown` until
 `admit_timeout_s`, then gets a 503. Waiting cannot fix that. With the flag,
-laplaced runs one fresh `lms ls --json` (bypassing the 5 s negative cache);
-if that listing succeeds, is not empty and has no entry for the id, the request
+laplaced runs one fresh `lms ls --json` per request, outside the broker lock
+(bypassing the 5 s negative cache); if that listing succeeds, is not empty,
+holds only catalog entries and has none for the id, the request
 gets an immediate 404 whose error names the id (`decision=reject
 reason=unknown-model` in the log). If the listing fails, times out, or is
-empty, the request queues as before. If the listing finds the model (a
-download just finished), it is priced and admitted in the same pass. A model
+empty, the request queues as before and is not checked again. If the
+listing finds the model (a download just finished), it is priced at once. A model
 still downloading is not listed yet, so it gets the 404 until the download
 completes; retry then. Rollback: remove the line and restart laplaced.
 

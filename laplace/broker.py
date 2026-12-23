@@ -87,9 +87,10 @@ class ContentionBroker:
         cap it at the largest achievable context; and replace an idle resident
         copy smaller than the need at once instead of waiting for the reaper.
         ``fail_unknown_model``: when a model has no cost (no catalog size and
-        no footprint table entry) and a fresh catalog listing succeeds without
-        it, end the admission at once with ``("unknown-model", None)`` instead
-        of queueing until the timeout. A failed listing still queues."""
+        no footprint table entry), check the catalog once per admission,
+        outside the lock: when a fresh listing succeeds without it, end the
+        admission at once with ``("unknown-model", None)`` instead of queueing
+        until the timeout. An inconclusive listing queues as before."""
         self._adapter = adapter
         self._reaper = reaper
         self._budget_override = budget_mb
@@ -208,9 +209,15 @@ class ContentionBroker:
         # best_effort: replace a smaller resident copy at most once per
         # admission, so a failed unload cannot loop.
         replace_used = False
+        # fail_unknown_model: at most one catalog check per admission.
+        catalog_checked = False
+        # True once this admission has been woken from the heap, so it may
+        # hold a wake to pass on.
+        woken = False
 
         while True:
             replace_id = None
+            check_catalog = False
             if abandoned is not None and abandoned():
                 return self._abandon(model_id, "before-evaluation")
             async with self._lock:
@@ -224,6 +231,7 @@ class ContentionBroker:
                         self._measured_eviction and not measured_eviction_used
                     ),
                     allow_replace=self._best_effort and not replace_used,
+                    allow_catalog_check=self._fail_unknown_model and not catalog_checked,
                 )
                 queued_for_unload = decision is None and self._reaper.is_unloading(model_id)
                 state = _ADMISSION_LOG.get()
@@ -236,10 +244,8 @@ class ContentionBroker:
                 if isinstance(decision, tuple) and decision[0] == "admit":
                     self._wake()
                     return "admit", decision[1]
-                if isinstance(decision, tuple) and decision[0] == "unknown-model":
-                    # This admission may hold a wake it will not use: pass it on.
-                    self._wake()
-                    return "unknown-model", None
+                if isinstance(decision, tuple) and decision[0] == "check-catalog":
+                    check_catalog = True
                 if isinstance(decision, tuple) and decision[0] == "evict":
                     _, needed_mb, evict_prio = decision[:3]
                     if len(decision) > 3 and decision[3]:
@@ -250,6 +256,22 @@ class ContentionBroker:
                 if isinstance(decision, tuple) and decision[0] == "replace":
                     replace_id = decision[1]
                     replace_used = True
+            if check_catalog:
+                catalog_checked = True
+                status = await self._catalog_status(model_id)
+                if status == "absent":
+                    log.warning(
+                        "laplace.broker: load decision model=%s ctx=%s decision=reject "
+                        "reason=unknown-model (not in catalog, no footprint table entry)",
+                        model_id,
+                        context_length,
+                    )
+                    if woken:
+                        # Pass on the wake this admission will not use.
+                        self._wake()
+                    return "unknown-model", None
+                # present: priced on the next pass. unknown: queues as before.
+                continue
             if replace_id is not None:
                 if abandoned is not None and abandoned():
                     return self._abandon(model_id, "before-replace")
@@ -320,6 +342,7 @@ class ContentionBroker:
                         continue
                 raise
             evicted_this_cycle = False
+            woken = True
 
     @staticmethod
     async def _park_or_abandon(
@@ -452,6 +475,7 @@ class ContentionBroker:
         need_context: int | None = None,
         allow_measured_eviction: bool = False,
         allow_replace: bool = False,
+        allow_catalog_check: bool = False,
     ):
         if self._headroom is not None and hasattr(self._adapter, "load_cost"):
             return await self._try_admit_live(
@@ -462,6 +486,7 @@ class ContentionBroker:
                 need_context,
                 allow_measured_eviction,
                 allow_replace,
+                allow_catalog_check=allow_catalog_check,
             )
         footprint = await self._footprint_mb(model_id)
         if self._unload_in_progress(model_id, context_length):
@@ -509,6 +534,8 @@ class ContentionBroker:
         need_context: int | None = None,
         allow_measured_eviction: bool = False,
         allow_replace: bool = False,
+        *,
+        allow_catalog_check: bool = False,
     ):
         if self._active_calls() >= self._max_concurrent:
             return None
@@ -619,18 +646,9 @@ class ContentionBroker:
             return None
 
         cost = await self._adapter.load_cost(model_id, context_length)
-        if cost is None and self._fail_unknown_model:
-            if await self._catalog_absent(model_id):
-                log.warning(
-                    "laplace.broker: load decision model=%s ctx=%s decision=reject "
-                    "reason=unknown-model (not in catalog, no footprint table entry)",
-                    model_id,
-                    context_length,
-                )
-                return ("unknown-model",)
-            # The fresh listing may have found it (a download just finished):
-            # price it now instead of parking without a wake.
-            cost = await self._adapter.load_cost(model_id, context_length)
+        if cost is None and allow_catalog_check:
+            # Checked by the caller outside the lock (a listing can take 30 s).
+            return ("check-catalog",)
         if cost is None:
             self._log_queue(
                 logging.WARNING,
@@ -1072,16 +1090,17 @@ class ContentionBroker:
     async def _resident(self) -> list[str]:
         return [entry.id for entry in await self._adapter.list_loaded() if entry.id]
 
-    async def _catalog_absent(self, model_id: str) -> bool:
-        """True only when the adapter confirms ``model_id`` is not in its catalog."""
-        check = getattr(self._adapter, "catalog_absent", None)
+    async def _catalog_status(self, model_id: str) -> str:
+        """The adapter's ``catalog_status``: absent, present or unknown."""
+        check = getattr(self._adapter, "catalog_status", None)
         if check is None:
-            return False
+            return "unknown"
         try:
-            return bool(await check(model_id))
+            status = await check(model_id)
         except Exception as exc:  # noqa: BLE001 - unknown is not absent
             log.warning("laplace.broker: catalog check failed for %s: %s", model_id, exc)
-            return False
+            return "unknown"
+        return status if status in ("absent", "present") else "unknown"
 
     async def _footprint_mb(self, model_id: str) -> int | None:
         if model_id in self._footprint_cache:

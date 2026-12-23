@@ -228,6 +228,11 @@ class LaplacedConfig:
             raise ValueError(
                 "laplaced config: fit_context_min_output_tokens must be a positive integer"
             )
+        if raw.get("fail_unknown_model") and not raw.get("live_memory_admission"):
+            log.warning(
+                "laplaced config: fail_unknown_model needs live_memory_admission; "
+                "it has no effect without it"
+            )
         margin = raw.get("file_cache_reclaim_margin", 0.05)
         if (
             isinstance(margin, bool)

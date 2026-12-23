@@ -26,7 +26,7 @@ class CatalogAdapter(CostAdapter):
         self.absent = list(absent)
         self.absent_calls = 0
 
-    async def catalog_absent(self, model_id):
+    async def catalog_status(self, model_id):
         self.absent_calls += 1
         answer = self.absent.pop(0) if len(self.absent) > 1 else self.absent[0]
         if isinstance(answer, Exception):
@@ -46,7 +46,7 @@ def _broker(adapter, *, fail, timeout_s):
 
 @pytest.mark.asyncio
 async def test_absent_model_fails_fast_with_flag(caplog):
-    adapter = CatalogAdapter(costs=COSTS, absent=[True])
+    adapter = CatalogAdapter(costs=COSTS, absent=["absent"])
     broker = _broker(adapter, fail=True, timeout_s=30.0)
     start = time.monotonic()
     with caplog.at_level(logging.INFO, logger="laplace.broker"):
@@ -64,25 +64,31 @@ async def test_absent_model_fails_fast_with_flag(caplog):
 
 @pytest.mark.asyncio
 async def test_flag_off_keeps_queueing_until_timeout():
-    adapter = CatalogAdapter(costs=COSTS, absent=[True])
+    adapter = CatalogAdapter(costs=COSTS, absent=["absent"])
     broker = _broker(adapter, fail=False, timeout_s=0.1)
     assert await broker.admit("openai/gpt-oss-120b", 64000) == "backpressure"
     assert adapter.absent_calls == 0
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("answer", [False, RuntimeError("lms ls hung")])
-async def test_unconfirmed_absence_still_queues(answer):
-    # A failed or inconclusive listing is "unknown", not "absent".
+@pytest.mark.parametrize("answer", ["unknown", "present", None, RuntimeError("lms ls hung")])
+async def test_unconfirmed_absence_still_queues_and_is_checked_once(answer):
+    # A failed or inconclusive listing is "unknown", not "absent"; a model
+    # listed without a size stays cost-unknown. Either way: one check per
+    # admission, however many wakes follow.
     adapter = CatalogAdapter(costs=COSTS, absent=[answer])
-    broker = _broker(adapter, fail=True, timeout_s=0.1)
-    assert await broker.admit("openai/gpt-oss-120b", 64000) == "backpressure"
-    assert adapter.absent_calls >= 1
+    broker = _broker(adapter, fail=True, timeout_s=0.3)
+    task = asyncio.create_task(broker.admit("openai/gpt-oss-120b", 64000))
+    for _ in range(5):
+        await asyncio.sleep(0.03)
+        await broker.notify_freed()
+    assert await task == "backpressure"
+    assert adapter.absent_calls == 1
 
 
 @pytest.mark.asyncio
 async def test_known_model_never_consults_catalog_check():
-    adapter = CatalogAdapter(costs=COSTS, absent=[True])
+    adapter = CatalogAdapter(costs=COSTS, absent=["absent"])
     broker = _broker(adapter, fail=True, timeout_s=0.1)
     assert await broker.admit("bot/c", CTX) == "admit"
     assert adapter.absent_calls == 0
@@ -93,12 +99,12 @@ async def test_freshly_listed_model_is_priced_and_admitted_at_once():
     # The download finished between load_cost's cached miss and the fresh
     # listing: the listing finds it, so the same pass prices and admits it.
     class JustDownloaded(CatalogAdapter):
-        async def catalog_absent(self, model_id):
+        async def catalog_status(self, model_id):
             self.absent_calls += 1
             self.costs["new/model"] = _cost(16000, 1000)
-            return False
+            return "present"
 
-    adapter = JustDownloaded(costs=dict(COSTS), absent=[False])
+    adapter = JustDownloaded(costs=dict(COSTS), absent=["present"])
     broker = _broker(adapter, fail=True, timeout_s=30.0)
     start = time.monotonic()
     assert await broker.admit("new/model", CTX) == "admit"
@@ -106,17 +112,57 @@ async def test_freshly_listed_model_is_priced_and_admitted_at_once():
 
 
 @pytest.mark.asyncio
-async def test_unknown_model_passes_on_a_held_wake():
-    # A queued waiter behind the rejected admission must still be woken.
-    adapter = CatalogAdapter(costs=COSTS, absent=[True])
+async def test_a_woken_unknown_model_passes_its_wake_on():
+    # max_concurrent=1: the missing-model request queues before it is priced.
+    # One done() wakes it; it is rejected and must wake the next waiter.
+    adapter = CatalogAdapter(costs=COSTS, absent=["absent"])
+    broker = ContentionBroker(
+        adapter, Reaper(adapter), headroom_mb=Probe(40000), timeout_s=5.0,
+        max_concurrent_lms=1, fail_unknown_model=True,
+    )
+    assert await broker.admit("bot/a", CTX) == "admit"
+    missing = asyncio.create_task(broker.admit("missing/model", CTX, priority="interactive"))
+    await asyncio.sleep(0.02)
+    nxt = asyncio.create_task(broker.admit("bot/c", CTX, priority="dreaming"))
+    await asyncio.sleep(0.02)
+    assert adapter.absent_calls == 0
+    await broker.done("bot/a")
+    assert await asyncio.wait_for(missing, timeout=1.0) == "unknown-model"
+    assert await asyncio.wait_for(nxt, timeout=1.0) == "admit"
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_rejection_does_not_wake_a_queued_waiter():
+    adapter = CatalogAdapter(costs=COSTS, absent=["absent"])
     broker = _broker(adapter, fail=True, timeout_s=30.0)
     fut = asyncio.get_running_loop().create_future()
     broker._waiters.append((0, 0, fut))
     assert await broker.admit("missing/model", CTX) == "unknown-model"
-    assert fut.done()
+    assert not fut.done()
 
 
-# --- LMStudioAdapter.catalog_absent -------------------------------------------
+@pytest.mark.asyncio
+async def test_catalog_check_runs_outside_the_broker_lock():
+    # A slow listing must not stall other admissions.
+    release = asyncio.Event()
+
+    class Slow(CatalogAdapter):
+        async def catalog_status(self, model_id):
+            self.absent_calls += 1
+            await release.wait()
+            return "absent"
+
+    adapter = Slow(costs=COSTS, absent=["absent"])
+    broker = _broker(adapter, fail=True, timeout_s=30.0)
+    slow = asyncio.create_task(broker.admit("missing/model", CTX))
+    await asyncio.sleep(0.02)
+    assert adapter.absent_calls == 1
+    assert await asyncio.wait_for(broker.admit("bot/c", CTX), timeout=1.0) == "admit"
+    release.set()
+    assert await slow == "unknown-model"
+
+
+# --- LMStudioAdapter.catalog_status -------------------------------------------
 
 def _adapter_with_ls(rc, out, calls=None):
     adapter = lmstudio.LMStudioAdapter()
@@ -134,9 +180,16 @@ def _adapter_with_ls(rc, out, calls=None):
 
 
 @pytest.mark.asyncio
-async def test_catalog_absent_true_only_for_successful_listing_without_id():
+async def test_catalog_status_absent_only_for_successful_listing_without_id():
     listing = json.dumps([{"modelKey": "txgsync/gpt-oss-120b-derestricted"}])
-    assert await _adapter_with_ls(0, listing).catalog_absent("openai/gpt-oss-120b") is True
+    assert await _adapter_with_ls(0, listing).catalog_status("openai/gpt-oss-120b") == "absent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_id", ["qwen/qwen3-coder-30b", "qwen/qwen3-coder-30b:2"])
+async def test_catalog_status_present_for_listed_and_versioned_ids(request_id):
+    listing = json.dumps([{"modelKey": "qwen/qwen3-coder-30b", "sizeBytes": 1}])
+    assert await _adapter_with_ls(0, listing).catalog_status(request_id) == "present"
 
 
 @pytest.mark.asyncio
@@ -148,20 +201,23 @@ async def test_catalog_absent_true_only_for_successful_listing_without_id():
         (0, "[]"),                     # empty catalog: suspicious, not proof
         (0, "not json"),
         (0, '{"modelKey": "x"}'),       # not a list
+        (0, "[null]"),                 # not catalog entries
+        (0, '[{"error": "boom"}]'),
+        (0, '[{"modelKey": "a"}, 3]'),
         (0, asyncio.TimeoutError()),   # listing timed out
     ],
 )
-async def test_catalog_absent_false_when_listing_is_not_conclusive(rc, out):
-    assert await _adapter_with_ls(rc, out).catalog_absent("openai/gpt-oss-120b") is False
+async def test_catalog_status_unknown_when_listing_is_not_conclusive(rc, out):
+    assert await _adapter_with_ls(rc, out).catalog_status("openai/gpt-oss-120b") == "unknown"
 
 
 @pytest.mark.asyncio
-async def test_catalog_absent_bypasses_negative_cache_and_caches_a_hit():
+async def test_catalog_status_bypasses_negative_cache_and_caches_a_hit():
     calls = []
     listing = json.dumps([{"modelKey": "new/model", "sizeBytes": 2 * 1024 ** 3}])
     adapter = _adapter_with_ls(0, listing, calls)
     adapter._catalog_negative[adapter.base_id("new/model")] = time.monotonic() + 60
-    assert await adapter.catalog_absent("new/model") is False
+    assert await adapter.catalog_status("new/model") == "present"
     assert len(calls) == 1
     # The hit is cached, so pricing no longer reports cost-unknown.
     assert await adapter._catalog_entry("new/model") == {
@@ -171,6 +227,31 @@ async def test_catalog_absent_bypasses_negative_cache_and_caches_a_hit():
 
 
 # --- config and HTTP ----------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_footprint_table_model_missing_from_catalog_is_not_rejected():
+    adapter = lmstudio.LMStudioAdapter(footprint_overrides={"table/model": 1000})
+
+    async def run(args, timeout):
+        if args[0] == "ps":
+            return 0, "[]", ""
+        if args[0] == "ls":
+            return 0, json.dumps([{"modelKey": "other/model", "sizeBytes": 1024}]), ""
+        raise AssertionError(f"unexpected lms call {args}")
+
+    adapter._run = run
+    broker = ContentionBroker(
+        adapter, Reaper(adapter), headroom_mb=Probe(40000), timeout_s=5.0,
+        fail_unknown_model=True,
+    )
+    assert await broker.admit("table/model", 4096) == "admit"
+
+
+def test_flag_without_live_admission_warns(caplog):
+    with caplog.at_level(logging.WARNING, logger="laplace_serve.config"):
+        LaplacedConfig.from_dict({"fail_unknown_model": True})
+    assert any("needs live_memory_admission" in r.getMessage() for r in caplog.records)
+
 
 def test_fail_unknown_model_flag_is_opt_in_validated_and_wired():
     assert LaplacedConfig().fail_unknown_model is False
