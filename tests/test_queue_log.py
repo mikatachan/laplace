@@ -19,7 +19,7 @@ def _queue_lines(caplog):
     return [r.getMessage() for r in caplog.records if "decision=queue" in r.getMessage()]
 
 
-def _idle_pool(headroom):
+def _idle_pool():
     """bot/c (33984 MB) never fits: idle bot/a credits only 17600 MB."""
     adapter = CostAdapter(
         costs=COSTS,
@@ -31,18 +31,29 @@ def _idle_pool(headroom):
     return adapter, reaper
 
 
+class ContextCostAdapter(CostAdapter):
+    """KV grows with context, so two contexts of one model differ in shortfall."""
+
+    async def load_cost(self, model_id, context_length):
+        return _cost(16000, (context_length or CTX) // 8)
+
+
+async def _wake_rounds(broker, rounds=100):
+    for _ in range(rounds):
+        await asyncio.sleep(0)
+        await broker.notify_freed()
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+
 @pytest.mark.asyncio
 async def test_hundred_rechecks_of_one_waiter_emit_at_most_two_lines(caplog):
-    adapter, reaper = _idle_pool(5000)
+    adapter, reaper = _idle_pool()
     probe = Probe(5000)
     broker = ContentionBroker(adapter, reaper, headroom_mb=probe, timeout_s=30)
     with caplog.at_level(logging.INFO, logger="laplace.broker"):
         task = asyncio.create_task(broker.admit("bot/c", CTX))
-        for _ in range(100):
-            await asyncio.sleep(0)
-            await broker.notify_freed()
-            for _ in range(5):
-                await asyncio.sleep(0)
+        await _wake_rounds(broker)
         assert probe.calls >= 100
         probe.values = [60000]
         await broker.notify_freed()
@@ -51,24 +62,29 @@ async def test_hundred_rechecks_of_one_waiter_emit_at_most_two_lines(caplog):
 
 
 @pytest.mark.asyncio
-async def test_queue_line_relogs_on_reason_change_and_after_interval(caplog, monkeypatch):
-    adapter, reaper = _idle_pool(5000)
+async def test_queue_line_relogs_on_reason_change_and_after_interval(caplog):
+    adapter, reaper = _idle_pool()
     probe = Probe(5000)
     broker = ContentionBroker(adapter, reaper, headroom_mb=probe, timeout_s=0.1)
     now = [1000.0]
     broker._clock = lambda: now[0]
     tier = PriorityTier.SCHEDULED
-    with caplog.at_level(logging.INFO, logger="laplace.broker"):
-        for _ in range(10):
+    # What admit_sized sets for one admission.
+    token = broker_mod._ADMISSION_LOG.set(broker_mod._QueueLogState())
+    try:
+        with caplog.at_level(logging.INFO, logger="laplace.broker"):
+            for _ in range(10):
+                assert await broker._try_admit("bot/c", tier, context_length=CTX) is None
+            assert len(_queue_lines(caplog)) == 1
+            # Shortfall moves to another 2 GB bucket: a new line.
+            probe.values = [1000]
             assert await broker._try_admit("bot/c", tier, context_length=CTX) is None
-        assert len(_queue_lines(caplog)) == 1
-        # Shortfall moves to another 2 GB bucket: a new line.
-        probe.values = [1000]
-        assert await broker._try_admit("bot/c", tier, context_length=CTX) is None
-        assert len(_queue_lines(caplog)) == 2
-        assert await broker._try_admit("bot/c", tier, context_length=CTX) is None
-        now[0] += broker_mod.QUEUE_LOG_INTERVAL_S
-        assert await broker._try_admit("bot/c", tier, context_length=CTX) is None
+            assert len(_queue_lines(caplog)) == 2
+            assert await broker._try_admit("bot/c", tier, context_length=CTX) is None
+            now[0] += broker_mod.QUEUE_LOG_INTERVAL_S
+            assert await broker._try_admit("bot/c", tier, context_length=CTX) is None
+    finally:
+        broker_mod._ADMISSION_LOG.reset(token)
     lines = _queue_lines(caplog)
     assert len(lines) == 3
     assert "suppressed=9" in lines[1]
@@ -76,20 +92,70 @@ async def test_queue_line_relogs_on_reason_change_and_after_interval(caplog, mon
 
 
 @pytest.mark.asyncio
+async def test_direct_try_admit_without_admission_logs_every_line(caplog):
+    adapter, reaper = _idle_pool()
+    broker = ContentionBroker(adapter, reaper, headroom_mb=Probe(5000), timeout_s=0.1)
+    with caplog.at_level(logging.INFO, logger="laplace.broker"):
+        for _ in range(3):
+            assert await broker._try_admit("bot/c", PriorityTier.SCHEDULED, context_length=CTX) is None
+    assert len(_queue_lines(caplog)) == 3
+
+
+@pytest.mark.asyncio
 async def test_backpressure_line_names_last_queue_reason(caplog):
-    adapter, reaper = _idle_pool(5000)
+    adapter, reaper = _idle_pool()
     broker = ContentionBroker(adapter, reaper, headroom_mb=Probe(5000), timeout_s=0.05)
     with caplog.at_level(logging.INFO, logger="laplace.broker"):
         assert await broker.admit("bot/c", CTX) == "backpressure"
     line = next(r.getMessage() for r in caplog.records if "decision=backpressure" in r.getMessage())
-    assert "model=bot/c" in line and "last_queue_reason=shortfall/" in line
-    assert broker._queue_log == {}
+    assert "model=bot/c" in line and "last_queue_reason=shortfall " in line
+
+
+@pytest.mark.asyncio
+async def test_concurrent_waiters_of_one_model_at_two_contexts_each_throttle(caplog):
+    # Gemini review r1: with one throttle key per model, two waiters whose keys
+    # differ (another shortfall bucket) alternated and logged on every wake.
+    # Each admission now keeps its own state.
+    adapter = ContextCostAdapter(costs={})
+    probe = Probe(0)
+    broker = ContentionBroker(
+        adapter, Reaper(adapter), headroom_mb=probe, timeout_s=30, max_concurrent_lms=4
+    )
+    with caplog.at_level(logging.INFO, logger="laplace.broker"):
+        big = asyncio.create_task(broker.admit("bot/c", CTX))
+        small = asyncio.create_task(broker.admit("bot/c", 32768))
+        await _wake_rounds(broker)
+        assert probe.calls >= 100
+        big.cancel()
+        small.cancel()
+        await asyncio.gather(big, small, return_exceptions=True)
+    lines = _queue_lines(caplog)
+    # cost_mb tells the waiters apart: 16000 + 1600 + kv (context // 8).
+    assert sum("cost_mb=33984 " in line for line in lines) == 1
+    assert sum("cost_mb=21696 " in line for line in lines) == 1
+    assert len(lines) == 2
+
+
+@pytest.mark.asyncio
+async def test_new_admission_logs_its_first_queue_line_after_an_abandoned_one(caplog):
+    adapter, reaper = _idle_pool()
+    broker = ContentionBroker(adapter, reaper, headroom_mb=Probe(5000), timeout_s=5)
+    gone = [False]
+    with caplog.at_level(logging.INFO, logger="laplace.broker"):
+        task = asyncio.create_task(broker.admit("bot/c", CTX, abandoned=lambda: gone[0]))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        gone[0] = True
+        assert await asyncio.wait_for(task, 5) == "abandoned"
+        assert len(_queue_lines(caplog)) == 1
+        assert await broker.admit("bot/c", CTX, timeout_s=0.01) == "backpressure"
+    assert len(_queue_lines(caplog)) == 2
 
 
 @pytest.mark.asyncio
 async def test_queue_line_names_busy_sibling_and_ineligible_residents(caplog):
     # bot/a:2 is idle but its base bot/a is in flight (the base-wide busy rule);
-    # bot/b is keep_loaded. Neither can be evicted for bot/c.
+    # keep/b is keep_loaded. Neither can be evicted for bot/c.
     adapter = CostAdapter(
         costs={**COSTS, "keep/b": _cost(16000, 16384)},
         loaded=[
@@ -106,7 +172,7 @@ async def test_queue_line_names_busy_sibling_and_ineligible_residents(caplog):
     with caplog.at_level(logging.INFO, logger="laplace.broker"):
         assert await broker._try_admit("bot/c", PriorityTier.SCHEDULED, context_length=CTX) is None
     (line,) = _queue_lines(caplog)
-    assert "blocked=bot/a:in-flight,bot/a:2:busy-sibling,keep/b:ineligible" in line
+    assert "blocked=bot/a:2:busy-sibling,bot/a:in-flight,keep/b:ineligible" in line
 
 
 @pytest.mark.asyncio
@@ -126,7 +192,7 @@ async def test_sibling_in_flight_marks_idle_base_busy_sibling(caplog):
     with caplog.at_level(logging.INFO, logger="laplace.broker"):
         assert await broker._try_admit("bot/c", PriorityTier.SCHEDULED, context_length=CTX) is None
     (line,) = _queue_lines(caplog)
-    assert "blocked=bot/a:busy-sibling,bot/a:2:in-flight" in line
+    assert "blocked=bot/a:2:in-flight,bot/a:busy-sibling" in line
 
 
 def test_run_app_gets_shutdown_timeout_below_launchd_exit_timeout(tmp_path, monkeypatch):
@@ -139,4 +205,4 @@ def test_run_app_gets_shutdown_timeout_below_launchd_exit_timeout(tmp_path, monk
     monkeypatch.setattr(serve_main.web, "run_app", lambda app, **kwargs: calls.append(kwargs))
     serve_main.main(["--config", str(config)])
     (kwargs,) = calls
-    assert kwargs["shutdown_timeout"] < 5
+    assert 0 < kwargs["shutdown_timeout"] < 5

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import heapq
 import logging
 import time
@@ -28,11 +29,30 @@ ABANDON_POLL_S = 1.0
 REPLACE_MIN_GAIN_MB = 2048
 # A parked admission re-evaluates on every wake, and each pass logged a
 # decision=queue line: ~6k lines per request in laplaced.log (card 20039eea).
-# Queue lines are logged per model only when the reason (with its shortfall
+# Each admission logs a queue line only when its reason (with its shortfall
 # bucket and blocked set) changes, or once per QUEUE_LOG_INTERVAL_S; the next
 # line carries suppressed=<count>.
 QUEUE_LOG_INTERVAL_S = 60.0
 QUEUE_LOG_SHORTFALL_BUCKET_MB = 2048
+
+
+class _QueueLogState:
+    """One admission's queue-log throttle: last key, when logged, suppressed."""
+
+    __slots__ = ("key", "logged_at", "suppressed")
+
+    def __init__(self) -> None:
+        self.key: tuple | None = None
+        self.logged_at = 0.0
+        self.suppressed = 0
+
+
+# Set by admit_sized for the length of one admission. The state lives and dies
+# with that admission, so waiters never share it and nothing is left behind on
+# abandon or cancel. Unset (a direct _try_admit call), every line is logged.
+_ADMISSION_LOG: contextvars.ContextVar[_QueueLogState | None] = contextvars.ContextVar(
+    "laplace_admission_log", default=None
+)
 
 
 class ContentionBroker:
@@ -82,8 +102,6 @@ class ContentionBroker:
         self._measured_eviction = measured_eviction
         self._best_effort = best_effort
         self._clock = time.monotonic
-        # model -> (reason key, last logged at, suppressed since then)
-        self._queue_log: dict[str, tuple[tuple, float, int]] = {}
         self._reaper.set_broker(self)
 
     @property
@@ -134,6 +152,29 @@ class ContentionBroker:
         ``timeout_s`` (optional) replaces the configured admission timeout for
         this call, so a caller that already waited can keep one overall budget.
         """
+        token = _ADMISSION_LOG.set(_QueueLogState())
+        try:
+            return await self._admit_sized(
+                model_id,
+                context_length,
+                priority,
+                need_context=need_context,
+                abandoned=abandoned,
+                timeout_s=timeout_s,
+            )
+        finally:
+            _ADMISSION_LOG.reset(token)
+
+    async def _admit_sized(
+        self,
+        model_id: str,
+        context_length: int | None,
+        priority: str,
+        *,
+        need_context: int | None,
+        abandoned: Callable[[], bool] | None,
+        timeout_s: float | None,
+    ) -> tuple[str, int | None]:
         if not model_id:
             return "admit", context_length
         if not (self._fit_context and need_context and context_length):
@@ -179,8 +220,10 @@ class ContentionBroker:
                     allow_replace=self._best_effort and not replace_used,
                 )
                 queued_for_unload = decision is None and self._reaper.is_unloading(model_id)
-                if decision is not None:
-                    self._queue_log.pop(model_id, None)
+                state = _ADMISSION_LOG.get()
+                if decision is not None and state is not None:
+                    # Admit, evict or replace: the next queue line starts fresh.
+                    state.key = None
                 if decision == "admit":
                     self._wake()
                     return "admit", context_length
@@ -287,35 +330,38 @@ class ContentionBroker:
             await asyncio.wait({fut}, timeout=min(ABANDON_POLL_S, left))
         return False
 
-    def _log_queue(self, level: int, model_id: str, key: tuple, msg: str, *args) -> None:
-        """Log a decision=queue line unless the same reason was logged recently.
+    def _log_queue(self, level: int, key: tuple, msg: str, *args) -> None:
+        """Log a decision=queue line unless this admission logged it recently.
 
-        ``key`` names the reason (and shortfall bucket and blocked set where
-        known). A line is emitted when ``key`` differs from the model's last
-        logged key, or QUEUE_LOG_INTERVAL_S after it; otherwise it is counted
-        and the count is appended to the next emitted line as suppressed=N.
+        ``key`` starts with the reason name, then what distinguishes it
+        (shortfall bucket, blocked set, contexts). A line is emitted when
+        ``key`` differs from this admission's last logged key, or
+        QUEUE_LOG_INTERVAL_S after it; otherwise it is counted and the count
+        is appended to the next emitted line as suppressed=N.
         """
-        now = self._clock()
-        last = self._queue_log.get(model_id)
-        if last is not None and last[0] == key and now - last[1] < QUEUE_LOG_INTERVAL_S:
-            self._queue_log[model_id] = (last[0], last[1], last[2] + 1)
+        state = _ADMISSION_LOG.get()
+        if state is None:
+            log.log(level, msg, *args)
             return
-        suppressed = last[2] if last is not None else 0
-        if suppressed:
+        now = self._clock()
+        if state.key == key and now - state.logged_at < QUEUE_LOG_INTERVAL_S:
+            state.suppressed += 1
+            return
+        if state.suppressed:
             msg += " suppressed=%s"
-            args = (*args, suppressed)
+            args = (*args, state.suppressed)
         log.log(level, msg, *args)
-        self._queue_log[model_id] = (key, now, 0)
+        state.key, state.logged_at, state.suppressed = key, now, 0
 
     def _backpressure(self, model_id: str) -> tuple[str, None]:
-        """End a wait with backpressure, naming the last queue reason logged."""
-        last = self._queue_log.pop(model_id, None)
+        """End a wait with backpressure, naming this admission's last queue reason."""
+        state = _ADMISSION_LOG.get()
         log.info(
             "laplace.broker: load decision model=%s decision=backpressure "
             "last_queue_reason=%s suppressed=%s",
             model_id,
-            "/".join(str(part) for part in last[0]) if last else "-",
-            last[2] if last else 0,
+            state.key[0] if state is not None and state.key else "-",
+            state.suppressed if state is not None else 0,
         )
         return "backpressure", None
 
@@ -510,7 +556,6 @@ class ContentionBroker:
         if covered == "wait":
             self._log_queue(
                 logging.INFO,
-                model_id,
                 ("pending-load-at-smaller-context", required_ctx),
                 "laplace.broker: load decision model=%s ctx=%s decision=queue "
                 "reason=pending-load-at-smaller-context",
@@ -554,7 +599,6 @@ class ContentionBroker:
             ]
             self._log_queue(
                 logging.INFO,
-                model_id,
                 ("resident-at-smaller-context", need_context, tuple(resident_ctx)),
                 "laplace.broker: load decision model=%s need_ctx=%s decision=queue "
                 "reason=resident-at-smaller-context resident_ctx=%s",
@@ -568,7 +612,6 @@ class ContentionBroker:
         if cost is None:
             self._log_queue(
                 logging.WARNING,
-                model_id,
                 ("cost-unknown", context_length),
                 "laplace.broker: load decision model=%s ctx=%s decision=queue "
                 "reason=cost-unknown (no catalog size or footprint table entry)",
@@ -581,7 +624,6 @@ class ContentionBroker:
         if snapshot is None:
             self._log_queue(
                 logging.WARNING,
-                model_id,
                 ("headroom-unreadable",),
                 "laplace.broker: load decision model=%s cost_mb=%s decision=queue "
                 "reason=headroom-unreadable",
@@ -600,12 +642,12 @@ class ContentionBroker:
             if decision == "queue":
                 key = (
                     "shortfall",
-                    extra["shortfall_mb"] // QUEUE_LOG_SHORTFALL_BUCKET_MB,
-                    extra["blocked"],
+                    extra.get("shortfall_mb", 0) // QUEUE_LOG_SHORTFALL_BUCKET_MB,
+                    extra.get("blocked"),
                 )
 
                 def emit(msg, *args):
-                    self._log_queue(logging.INFO, model_id, key, msg, *args)
+                    self._log_queue(logging.INFO, key, msg, *args)
 
             emit(
                 "laplace.broker: load decision model=%s ctx=%s parallel=%s cost_mb=%s "
@@ -655,11 +697,11 @@ class ContentionBroker:
         ]
         # Why each resident that is not a victim cannot be evicted (card
         # 0c7b7338): reaper-ineligible, or one of the _busy_reason values.
-        blocked = ",".join(
+        blocked = ",".join(sorted(
             f"{entry.id}:{self._blocked_reason(entry, entries)}"
             for entry in entries
             if entry not in evictable
-        ) or "-"
+        )) or "-"
         # Credit idle victims with weights + overhead only: KV they no longer
         # hold is not counted, so eviction is chosen only when it surely helps.
         credit = 0
@@ -817,7 +859,6 @@ class ContentionBroker:
             return False
         self._log_queue(
             logging.INFO,
-            model_id,
             ("unload-in-progress", context_length),
             "laplace.broker: load decision model=%s ctx=%s decision=queue "
             "reason=unload-in-progress",
