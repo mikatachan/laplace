@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import tomllib
 from collections.abc import Iterable, Mapping
@@ -231,7 +232,12 @@ class LaplacedConfig:
                 "laplaced config: fit_context_min_output_tokens must be a positive integer"
             )
         backstop = raw.get("waiter_backstop_s", 5.0)
-        if isinstance(backstop, bool) or not isinstance(backstop, (int, float)) or backstop <= 0:
+        if (
+            isinstance(backstop, bool)
+            or not isinstance(backstop, (int, float))
+            or not math.isfinite(backstop)
+            or backstop <= 0
+        ):
             raise ValueError("laplaced config: waiter_backstop_s must be a positive number")
         margin = raw.get("file_cache_reclaim_margin", 0.05)
         if (

@@ -296,7 +296,9 @@ class ContentionBroker:
                     continue
                 if self._wake_gen and eval_gen != self._gen:
                     # State changed while this evaluation ran: its wake found
-                    # no parked entry for us. Re-evaluate instead of parking.
+                    # no parked entry for us. Re-evaluate instead of parking,
+                    # with eviction allowed again as after any wake.
+                    evicted_this_cycle = False
                     continue
                 fut = loop.create_future()
                 self._counter += 1
@@ -388,21 +390,24 @@ class ContentionBroker:
                     return "abandoned"
                 if next_backstop is not None and now >= next_backstop:
                     async with self._lock:
+                        now = loop.time()
                         if fut.done():
                             return "woken"
                         live = [e for e in self._waiters if not e[3].done()]
                         # One backstop evaluation per interval broker-wide:
                         # once the head leaves, the next waiter must not
                         # count as head for the same tick.
-                        if (
-                            live
-                            and min(live) is entry
-                            and now - self._last_backstop >= self._backstop_s
-                        ):
+                        is_head = bool(live) and min(live) is entry
+                        if is_head and now - self._last_backstop >= self._backstop_s:
                             self._last_backstop = now
                             self._remove_waiter(entry)
                             return "backstop"
-                    next_backstop = now + self._backstop_s
+                    if is_head:
+                        # Another waiter used this interval: retry when it ends.
+                        next_backstop = self._last_backstop + self._backstop_s
+                    else:
+                        next_backstop = now + self._backstop_s
+                    now = loop.time()
                 step = deadline - now
                 if next_backstop is not None:
                     step = min(step, next_backstop - now)

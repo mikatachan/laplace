@@ -275,3 +275,50 @@ def test_flag_is_opt_in_validated_and_wired():
         LaplacedConfig.from_dict({"wake_on_state_change": "yes"})
     with pytest.raises(ValueError, match="waiter_backstop_s"):
         LaplacedConfig.from_dict({"waiter_backstop_s": 0})
+
+
+@pytest.mark.asyncio
+async def test_change_during_a_no_evict_pass_allows_eviction_again(monkeypatch):
+    # Pass 1 evicts; pass 2 runs with eviction off and a state change lands
+    # during it; pass 3 must be allowed to evict again (Gemini r1 finding 1).
+    headroom = Headroom(0)
+    broker = _broker(headroom)
+    seen = []
+
+    async def scripted(model_id, priority, *, allow_evict=True, **kwargs):
+        seen.append(allow_evict)
+        if len(seen) == 1:
+            return ("evict", 100, priority)
+        if len(seen) == 2:
+            broker.wake_waiter()
+            return None
+        return "admit" if allow_evict else None
+
+    async def no_free(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(broker, "_try_admit", scripted)
+    monkeypatch.setattr(broker._reaper, "request_free", no_free)
+    assert await asyncio.wait_for(broker.admit("bot/c", CTX), timeout=1.0) == "admit"
+    assert seen == [True, False, True]
+
+
+@pytest.mark.asyncio
+async def test_waiter_cancelled_after_its_wake_passes_the_wake_on():
+    headroom = Headroom(0)
+    broker = _broker(headroom)
+    first = asyncio.create_task(broker.admit("bot/c", CTX, priority="interactive"))
+    await asyncio.sleep(0.01)
+    second = asyncio.create_task(broker.admit("bot/c", CTX, priority="dreaming"))
+    await asyncio.sleep(0.05)
+    headroom.value = 40000
+    broker.wake_waiter()  # the wake lands on first...
+    first.cancel()        # ...which is cancelled before it can use it
+    await asyncio.gather(first, return_exceptions=True)
+    assert await asyncio.wait_for(second, timeout=1.0) == "admit"
+
+
+def test_backstop_must_be_finite():
+    for bad in (float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="waiter_backstop_s"):
+            LaplacedConfig.from_dict({"waiter_backstop_s": bad})
