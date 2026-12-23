@@ -26,8 +26,12 @@ class Reaper:
         *,
         delay_seconds: float = 300.0,
         keep_loaded: set[str] | None = None,
+        refuse_double_unload: bool = False,
     ):
         self.adapter = adapter
+        # Opt-in (card 3663f194): a reaper unload skips a base that another
+        # reaper unload is already unloading, instead of unloading it again.
+        self._refuse_double_unload = refuse_double_unload
         self._delay = delay_seconds
         self._keep_loaded = frozenset(keep_loaded or set())
         self._last_used: dict[str, float] = {}
@@ -151,7 +155,7 @@ class Reaper:
         while self._unloading.get(base_id, 0) > 0:
             await self._unload_done[base_id].wait()
 
-    async def _unload(self, model_id: str, *, reason: str) -> bool:
+    async def _unload(self, model_id: str, *, reason: str, claimed: bool = False) -> bool:
         """Unload ``model_id`` unless an admission has claimed it since selection.
 
         Callers pick victims from a list built before earlier awaits, so the
@@ -163,11 +167,28 @@ class Reaper:
         Busy means any request in flight for the model's base, because which
         instance serves a request is not known exactly (see
         _resolve_acquire_model_id).
+
+        With refuse_double_unload, a base another reaper unload already holds
+        is skipped: two evictions that picked the same victim from their own
+        snapshots run one unload, and only that one is credited. The check and
+        the claim have no await between them. ``claimed``: the caller already
+        holds this base's unloading mark (unload_for_replace).
         """
         base_id = self.adapter.base_id(model_id)
         if self._is_loading(model_id) or self._base_in_flight(model_id):
             log.info(
                 "laplace.reaper: skip unload of %s (%s): claimed by an admission",
+                model_id,
+                reason,
+            )
+            return False
+        if (
+            self._refuse_double_unload
+            and not claimed
+            and self._unloading.get(base_id, 0) > 0
+        ):
+            log.info(
+                "laplace.reaper: skip unload of %s (%s): already unloading",
                 model_id,
                 reason,
             )
@@ -321,7 +342,7 @@ class Reaper:
         try:
             if not await self._adopted_guard_allows(model_id, None, reason):
                 return False
-            return await self._unload(model_id, reason=reason)
+            return await self._unload(model_id, reason=reason, claimed=True)
         finally:
             self._release_unloading(base_id, done)
 

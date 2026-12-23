@@ -42,7 +42,11 @@ def build_components(
         kv_bytes_per_token_overrides=dict(config.model_kv_bytes_per_token) or None,
         runtime_overhead_overrides=dict(config.model_runtime_overhead) or None,
     )
-    reaper = Reaper(adapter, keep_loaded=set(config.keep_loaded))
+    reaper = Reaper(
+        adapter,
+        keep_loaded=set(config.keep_loaded),
+        refuse_double_unload=config.refuse_double_unload,
+    )
     broker = ContentionBroker(
         adapter,
         reaper,
