@@ -61,9 +61,15 @@ async def _two_request_frees(
     finally:
         # On a failed assertion, do not leave evictions parked on the gate.
         adapter.gate.set()
-        for task in tasks:
-            if not task.done():
-                task.cancel()
+        await _cancel(tasks)
+
+
+async def _cancel(tasks):
+    """Cancel tasks still running and wait for them, so none outlives the test."""
+    pending = [task for task in tasks if not task.done()]
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -184,8 +190,7 @@ async def _stale_second_eviction(adapter, reaper):
         return first, await asyncio.wait_for(second, 2.0)
     finally:
         hold.set()
-        if not second.done():
-            second.cancel()
+        await _cancel([second])
 
 
 @pytest.mark.asyncio
@@ -199,17 +204,20 @@ async def test_flag_off_stale_snapshot_unloads_again():
 @pytest.mark.asyncio
 async def test_stale_snapshot_victim_is_not_unloaded_again():
     adapter, reaper = _setup(["a/m"], refuse=True)
+    # An unmanaged (external) model the eviction never picks keeps the fresh
+    # listing non-empty; an empty one reads as a failed lms ps and goes ahead.
+    adapter.loaded["ext/m"] = loaded_model("ext/m", size_bytes=10 * _GIB)
     assert await _stale_second_eviction(adapter, reaper) == (True, False)
     assert adapter.force_unload_calls == ["a/m"]
     assert not reaper.is_unloading("a/m")
 
 
 @pytest.mark.asyncio
-async def test_flag_off_unload_does_not_list_loaded():
-    # Flag off, _unload goes straight to force_unload as on main: no residency
-    # probe, so the adapter call sequence is unchanged, even for a model that
-    # is no longer listed.
-    adapter, reaper = _setup(["x/y"], refuse=False)
+@pytest.mark.parametrize("refuse, listings", [(False, 1), (True, 3)])
+async def test_residency_probe_runs_only_with_the_flag(refuse, listings):
+    # Flag off, an eviction lists once (its snapshot) and goes straight to
+    # force_unload per victim, as on main. Flag on adds one probe per victim.
+    adapter, reaper = _setup(["a/m", "b/m"], refuse=refuse)
     adapter.gate.set()
     listed = []
     real_list = adapter.list_loaded
@@ -219,9 +227,18 @@ async def test_flag_off_unload_does_not_list_loaded():
         return await real_list()
 
     adapter.list_loaded = counting_list
-    await reaper._unload("a/m", reason="reaper:request-free")
-    assert listed == []
-    assert adapter.force_unload_calls == ["a/m"]
+    assert await reaper.request_free(15000) is True
+    assert len(listed) == listings
+    assert adapter.force_unload_calls == ["a/m", "b/m"]
+
+
+@pytest.mark.asyncio
+async def test_stale_victim_is_skipped_and_eviction_moves_on():
+    # B's snapshot is [a/m, b/m]; a/m went away under it, so B skips it and
+    # unloads b/m instead (the move-on rule of the refused case).
+    adapter, reaper = _setup(["a/m", "b/m"], refuse=True)
+    assert await _stale_second_eviction(adapter, reaper) == (True, True)
+    assert adapter.force_unload_calls == ["a/m", "b/m"]
 
 
 @pytest.mark.asyncio
@@ -229,17 +246,64 @@ async def test_flag_off_unload_does_not_list_loaded():
     "resident, victim, unloads",
     [
         (["a/m"], "a/m", True),
-        (["a/m:2"], "a/m", True),  # a base id covers its instances
-        (["a/m"], "a/m:2", False),  # an instance id must be listed exactly
-        ([], "a/m", False),  # empty or failed listing: skip
+        (["a/m:2", "x/y"], "a/m", False),  # listed ids must match exactly
+        (["a/m"], "a/m:2", False),
+        ([], "a/m", True),  # empty = what a failed lms ps returns: go ahead
     ],
 )
-async def test_residency_recheck_with_flag_on(resident, victim, unloads):
+async def test_residency_recheck_for_snapshot_victims(resident, victim, unloads):
     adapter, reaper = _setup(resident, refuse=True)
     adapter.gate.set()
-    assert await reaper._unload(victim, reason="reaper:request-free") is unloads
+    assert await reaper._unload(
+        victim, reason="reaper:request-free", from_snapshot=True
+    ) is unloads
     assert adapter.force_unload_calls == ([victim] if unloads else [])
     assert not reaper.is_unloading(victim)
+
+
+@pytest.mark.asyncio
+async def test_no_residency_recheck_off_the_snapshot_paths():
+    # The idle-delay path's id comes from a client request and may not match
+    # the lms ps id: it is not re-checked, so it unloads as on main.
+    adapter, reaper = _setup(["a/m:2"], refuse=True)
+    adapter.gate.set()
+    await reaper._unload("a/m:7", reason="reaper:idle-delay")
+    assert adapter.force_unload_calls == ["a/m:7"]
+
+
+@pytest.mark.asyncio
+async def test_unload_during_the_residency_probe_is_refused_and_waiter_woken():
+    adapter, reaper = _setup(["a/m"], refuse=True)
+    adapter.gate.set()
+    probing, release = asyncio.Event(), asyncio.Event()
+    real_list = adapter.list_loaded
+
+    async def held_list():
+        probing.set()
+        await release.wait()
+        return await real_list()
+
+    adapter.list_loaded = held_list
+    first = asyncio.create_task(
+        reaper._unload("a/m", reason="reaper:request-free", from_snapshot=True)
+    )
+    waiter = None
+    try:
+        await asyncio.wait_for(probing.wait(), 1.0)
+        assert reaper.is_unloading("a/m")
+        assert await asyncio.wait_for(
+            reaper._unload("a/m", reason="reaper:managed-idle-sweep"), 1.0
+        ) is False
+        waiter = asyncio.create_task(reaper.wait_unloaded("a/m"))
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        release.set()
+        assert await asyncio.wait_for(first, 1.0) is True
+        await asyncio.wait_for(waiter, 1.0)
+    finally:
+        release.set()
+        await _cancel([first] + ([waiter] if waiter else []))
+    assert adapter.force_unload_calls == ["a/m"]
 
 
 @pytest.mark.asyncio
@@ -247,10 +311,16 @@ async def test_replace_after_an_eviction_started_is_refused():
     # Gap (1), eviction first: replace refuses on the held mark.
     adapter, reaper = _setup(["a/m"], refuse=True)
     eviction = asyncio.create_task(reaper.request_free(5000))
-    await asyncio.wait_for(adapter.unload_started.wait(), 1.0)
-    assert await asyncio.wait_for(reaper.unload_for_replace("a/m"), 1.0) is False
-    adapter.gate.set()
-    assert await asyncio.wait_for(eviction, 2.0) is True
+    try:
+        await asyncio.wait_for(adapter.unload_started.wait(), 1.0)
+        assert await asyncio.wait_for(
+            reaper.unload_for_replace("a/m"), 1.0
+        ) is False
+        adapter.gate.set()
+        assert await asyncio.wait_for(eviction, 2.0) is True
+    finally:
+        adapter.gate.set()
+        await _cancel([eviction])
     assert adapter.force_unload_calls == ["a/m"]
 
 
@@ -278,8 +348,7 @@ async def test_eviction_while_replace_awaits_its_guard_is_refused():
         assert await asyncio.wait_for(replace, 2.0) is True
     finally:
         release.set()
-        if not replace.done():
-            replace.cancel()
+        await _cancel([replace])
     assert adapter.force_unload_calls == ["a/m"]
 
 
