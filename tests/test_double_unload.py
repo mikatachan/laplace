@@ -31,14 +31,26 @@ def _setup(models, *, refuse):
     return adapter, reaper
 
 
-async def _two_request_frees(adapter, reaper, needed_mb=5000):
+async def _until(predicate, what):
+    for _ in range(1000):
+        if predicate():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+async def _two_request_frees(adapter, reaper, second_ready, needed_mb=5000):
+    """Run two evictions; open the gate only once ``second_ready(second)``.
+
+    Waiting on an explicit condition (not a fixed number of yields) proves the
+    second eviction reached its unload decision while the first unload was
+    still open, so the assertions cannot pass vacuously.
+    """
     first = asyncio.create_task(reaper.request_free(needed_mb))
     await asyncio.wait_for(adapter.unload_started.wait(), 1.0)
     second = asyncio.create_task(reaper.request_free(needed_mb))
-    # Let the second eviction take its snapshot and pick its victim while the
-    # first unload is still open.
-    for _ in range(5):
-        await asyncio.sleep(0)
+    await _until(lambda: second_ready(second), "the second eviction")
+    assert reaper.is_unloading("a/m") and not first.done()
     adapter.gate.set()
     return await asyncio.wait_for(asyncio.gather(first, second), 2.0)
 
@@ -47,7 +59,9 @@ async def _two_request_frees(adapter, reaper, needed_mb=5000):
 async def test_flag_off_two_evictions_unload_the_same_model_twice():
     # The old path, kept while the flag is off: documents the bug.
     adapter, reaper = _setup(["a/m"], refuse=False)
-    results = await _two_request_frees(adapter, reaper)
+    results = await _two_request_frees(
+        adapter, reaper, lambda _: adapter.events.count("unload-start:a/m") == 2
+    )
     assert adapter.force_unload_calls == ["a/m", "a/m"]
     assert results == [True, True]
 
@@ -55,7 +69,8 @@ async def test_flag_off_two_evictions_unload_the_same_model_twice():
 @pytest.mark.asyncio
 async def test_two_concurrent_evictions_yield_one_unload():
     adapter, reaper = _setup(["a/m"], refuse=True)
-    results = await _two_request_frees(adapter, reaper)
+    # The second eviction is refused and returns before the first unload ends.
+    results = await _two_request_frees(adapter, reaper, lambda second: second.done())
     assert adapter.force_unload_calls == ["a/m"]
     # Only the eviction that unloaded the model is credited with it.
     assert results == [True, False]
@@ -65,7 +80,9 @@ async def test_two_concurrent_evictions_yield_one_unload():
 @pytest.mark.asyncio
 async def test_second_eviction_moves_on_to_the_next_victim():
     adapter, reaper = _setup(["a/m", "b/m"], refuse=True)
-    results = await _two_request_frees(adapter, reaper)
+    results = await _two_request_frees(
+        adapter, reaper, lambda _: "unload-start:b/m" in adapter.events
+    )
     assert adapter.force_unload_calls == ["a/m", "b/m"]
     assert results == [True, True]
 
