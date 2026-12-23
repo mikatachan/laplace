@@ -401,6 +401,21 @@ run `scripts/gen-token-words.py --check` with its directory, and re-measure
 with `scripts/measure-need-estimate.py`. Costing a 480 KB body takes about
 25 ms on the event loop. Rollback: remove the line and restart laplaced.
 
+### Queue and backpressure log lines
+
+A queued request is evaluated again on every wake. Each request logs a
+`decision=queue` line only when its reason changes (for a memory shortfall:
+the 2 GB shortfall bucket and the `blocked=` set), or once a minute while it
+stays the same; that line ends in `suppressed=<n>`, the number of identical checks
+not logged. Shortfall lines carry `blocked=<id>:<reason>,...` for each
+resident that cannot be evicted: `in-flight`, `busy-sibling` (another instance
+of the same base is in flight), `reserved`, `sibling-reserved`,
+`reported-busy`, or `ineligible` (keep_loaded, loading or external). When a
+wait ends in backpressure the broker logs `decision=backpressure` with that
+request's `last_queue_reason=`. On SIGTERM laplaced shuts down within 3 s
+(`shutdown_timeout`), inside launchd's 5 s exit timeout; requests still
+running are cut.
+
 ### Opt-in: cancel a queued admission when its client disconnects
 
 `cancel_admission_on_disconnect = true` (off by default). aiohttp does not
