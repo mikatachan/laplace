@@ -70,6 +70,7 @@ class ContentionBroker:
         fit_context: bool = False,
         measured_eviction: bool = False,
         best_effort: bool = False,
+        fail_unknown_model: bool = False,
     ):
         """``headroom_mb`` enables live-memory admission: a cold load must fit
         in the live headroom it returns, after reserving KV growth for busy
@@ -84,7 +85,11 @@ class ContentionBroker:
         then decide again on the measured headroom. ``best_effort`` (needs
         ``fit_context``): when the need costs more than could ever be freed,
         cap it at the largest achievable context; and replace an idle resident
-        copy smaller than the need at once instead of waiting for the reaper."""
+        copy smaller than the need at once instead of waiting for the reaper.
+        ``fail_unknown_model``: when a model has no cost (no catalog size and
+        no footprint table entry) and a fresh catalog listing succeeds without
+        it, end the admission at once with ``("unknown-model", None)`` instead
+        of queueing until the timeout. A failed listing still queues."""
         self._adapter = adapter
         self._reaper = reaper
         self._budget_override = budget_mb
@@ -101,6 +106,7 @@ class ContentionBroker:
         self._fit_context = fit_context
         self._measured_eviction = measured_eviction
         self._best_effort = best_effort
+        self._fail_unknown_model = fail_unknown_model
         self._clock = time.monotonic
         self._reaper.set_broker(self)
 
@@ -230,6 +236,10 @@ class ContentionBroker:
                 if isinstance(decision, tuple) and decision[0] == "admit":
                     self._wake()
                     return "admit", decision[1]
+                if isinstance(decision, tuple) and decision[0] == "unknown-model":
+                    # This admission may hold a wake it will not use: pass it on.
+                    self._wake()
+                    return "unknown-model", None
                 if isinstance(decision, tuple) and decision[0] == "evict":
                     _, needed_mb, evict_prio = decision[:3]
                     if len(decision) > 3 and decision[3]:
@@ -609,6 +619,18 @@ class ContentionBroker:
             return None
 
         cost = await self._adapter.load_cost(model_id, context_length)
+        if cost is None and self._fail_unknown_model:
+            if await self._catalog_absent(model_id):
+                log.warning(
+                    "laplace.broker: load decision model=%s ctx=%s decision=reject "
+                    "reason=unknown-model (not in catalog, no footprint table entry)",
+                    model_id,
+                    context_length,
+                )
+                return ("unknown-model",)
+            # The fresh listing may have found it (a download just finished):
+            # price it now instead of parking without a wake.
+            cost = await self._adapter.load_cost(model_id, context_length)
         if cost is None:
             self._log_queue(
                 logging.WARNING,
@@ -1049,6 +1071,17 @@ class ContentionBroker:
 
     async def _resident(self) -> list[str]:
         return [entry.id for entry in await self._adapter.list_loaded() if entry.id]
+
+    async def _catalog_absent(self, model_id: str) -> bool:
+        """True only when the adapter confirms ``model_id`` is not in its catalog."""
+        check = getattr(self._adapter, "catalog_absent", None)
+        if check is None:
+            return False
+        try:
+            return bool(await check(model_id))
+        except Exception as exc:  # noqa: BLE001 - unknown is not absent
+            log.warning("laplace.broker: catalog check failed for %s: %s", model_id, exc)
+            return False
 
     async def _footprint_mb(self, model_id: str) -> int | None:
         if model_id in self._footprint_cache:

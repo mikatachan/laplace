@@ -88,6 +88,11 @@ class LaplacedConfig:
     # smaller resident copy of the same model at once instead of waiting for
     # the reaper's idle unload.
     fit_context_best_effort: bool = False
+    # Opt-in, needs live_memory_admission: a request for a model with no
+    # catalog size and no footprint table entry gets an immediate 404 naming
+    # the id when a fresh catalog listing succeeds without it, instead of
+    # queueing as cost-unknown until admit_timeout_s.
+    fail_unknown_model: bool = False
     # Opt-in, needs fit_context_admission: estimate message text by per-word
     # token costs measured offline instead of one token per byte.
     fit_context_word_estimate: bool = False
@@ -211,6 +216,7 @@ class LaplacedConfig:
             "unlisted_model_max_context",
             "measured_eviction",
             "fit_context_best_effort",
+            "fail_unknown_model",
             "fit_context_word_estimate",
             "adopt_resident_on_start",
             "cancel_admission_on_disconnect",

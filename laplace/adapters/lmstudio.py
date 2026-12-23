@@ -303,6 +303,31 @@ class LMStudioAdapter:
         self._catalog_negative[base] = time.monotonic() + _CATALOG_NEGATIVE_TTL_S
         return None
 
+    async def catalog_absent(self, model_id: str) -> bool:
+        """True only when a fresh, non-empty ``lms ls --json`` has no entry for ``model_id``.
+
+        Bypasses the negative cache. A failed, empty or unparseable listing
+        returns False: that is "unknown", not "absent". A found entry is cached
+        like ``_catalog_entry`` caches it.
+        """
+        base = self.base_id(model_id)
+        try:
+            rc, out, _err = await self._run(["ls", "--json"], timeout=30.0)
+            if rc != 0:
+                return False
+            entries = json.loads(out or "[]")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("lmstudio: catalog listing failed for %s: %s", base, exc)
+            return False
+        if not isinstance(entries, list) or not entries:
+            return False
+        for entry in entries:
+            if isinstance(entry, dict) and self._matches(entry, base):
+                self._catalog_entries[base] = entry
+                self._catalog_negative.pop(base, None)
+                return False
+        return True
+
     async def max_context_length(self, model_id: str) -> int | None:
         entry = await self._catalog_entry(model_id)
         if entry is None:
