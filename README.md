@@ -435,6 +435,20 @@ completing on its own) are caught by a backstop: every `waiter_backstop_s`
 (default 5) the head of the queue evaluates once. Rollback: remove the line
 and restart laplaced.
 
+### Opt-in: one unload per model when evictions overlap
+
+`refuse_double_unload = true` (off by default). Evictions choose victims from
+their own `lms ps` snapshot and run outside the broker lock, so two queued
+requests (or a request and the idle sweep) can pick the same idle model.
+Without the flag both run `lms unload` on it and both count its memory as
+freed. With the flag, a reaper unload skips a model whose base another reaper
+unload is already unloading: the second eviction moves on to its next victim,
+or reports that it freed nothing, and its request waits for the first unload's
+wake. Trade-off: a second eviction that would have counted the shared unload
+may now unload a different idle model instead. The log shows
+`skip unload of <id> (<reason>): already unloading`. Rollback: remove the line
+and restart laplaced.
+
 ### Opt-in: cancel a queued admission when its client disconnects
 
 `cancel_admission_on_disconnect = true` (off by default). aiohttp does not

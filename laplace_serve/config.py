@@ -101,6 +101,11 @@ class LaplacedConfig:
     # queued requests of one tier re-evaluate each other in a tight loop.
     wake_on_state_change: bool = False
     waiter_backstop_s: float = 5.0
+    # Opt-in: a reaper unload skips a model another reaper unload is already
+    # unloading (two evictions that picked the same idle model run one
+    # `lms unload`, and only one is credited with the freed memory). Off keeps
+    # the old path, which unloads the model a second time.
+    refuse_double_unload: bool = False
     # Opt-in, needs fit_context_admission: estimate message text by per-word
     # token costs measured offline instead of one token per byte.
     fit_context_word_estimate: bool = False
@@ -226,6 +231,7 @@ class LaplacedConfig:
             "fit_context_best_effort",
             "fail_unknown_model",
             "wake_on_state_change",
+            "refuse_double_unload",
             "fit_context_word_estimate",
             "adopt_resident_on_start",
             "cancel_admission_on_disconnect",
