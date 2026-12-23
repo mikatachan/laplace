@@ -57,6 +57,8 @@ def build_components(
         fit_context=config.fit_context_admission,
         measured_eviction=config.measured_eviction,
         best_effort=config.fit_context_best_effort,
+        wake_on_state_change=config.wake_on_state_change,
+        backstop_s=config.waiter_backstop_s,
     )
     return adapter, reaper, broker
 
