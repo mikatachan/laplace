@@ -155,7 +155,14 @@ class Reaper:
         while self._unloading.get(base_id, 0) > 0:
             await self._unload_done[base_id].wait()
 
-    async def _unload(self, model_id: str, *, reason: str, claimed: bool = False) -> bool:
+    async def _unload(
+        self,
+        model_id: str,
+        *,
+        reason: str,
+        claimed: bool = False,
+        from_snapshot: bool = False,
+    ) -> bool:
         """Unload ``model_id`` unless an admission has claimed it since selection.
 
         Callers pick victims from a list built before earlier awaits, so the
@@ -172,7 +179,11 @@ class Reaper:
         is skipped: two evictions that picked the same victim from their own
         snapshots run one unload, and only that one is credited. The check and
         the claim have no await between them. ``claimed``: the caller already
-        holds this base's unloading mark (unload_for_replace).
+        holds this base's unloading mark (unload_for_replace), and with the
+        flag on no other unload can take it while it is held.
+        ``from_snapshot``: the victim id comes from a list_loaded() snapshot
+        taken before earlier awaits; with the flag on, residency is re-checked
+        after the claim, for a victim whose earlier unload already finished.
         """
         base_id = self.adapter.base_id(model_id)
         if self._is_loading(model_id) or self._base_in_flight(model_id):
@@ -195,9 +206,35 @@ class Reaper:
             return False
         done = self._claim_unloading(base_id)
         try:
+            if (
+                self._refuse_double_unload
+                and from_snapshot
+                and not await self._still_listed(model_id)
+            ):
+                # Victim picked from a snapshot taken before another unload of
+                # it finished. The mark is held across the probe, so a
+                # concurrent unload is still refused while it runs.
+                log.info(
+                    "laplace.reaper: skip unload of %s (%s): no longer resident",
+                    model_id,
+                    reason,
+                )
+                return False
             return await self.adapter.force_unload(model_id, reason=reason)
         finally:
             self._release_unloading(base_id, done)
+
+    async def _still_listed(self, model_id: str) -> bool:
+        """Fresh list_loaded() check for a victim taken from a listing.
+
+        The id must be listed exactly, as it was in the caller's snapshot. An
+        empty listing is also what a failed `lms ps` returns, so it reads as
+        unknown and the unload goes ahead, as without the check.
+        """
+        entries = await self.adapter.list_loaded()
+        if not entries:
+            return True
+        return any(entry.id == model_id for entry in entries)
 
     def _claim_unloading(self, base_id: str) -> asyncio.Event:
         self._unloading[base_id] = self._unloading.get(base_id, 0) + 1
@@ -412,7 +449,9 @@ class Reaper:
                     continue
                 if model_id in active:
                     continue
-                unloaded = await self._unload(model_id, reason="reaper:duplicate")
+                unloaded = await self._unload(
+                    model_id, reason="reaper:duplicate", from_snapshot=True
+                )
                 if unloaded:
                     reaped.append(model_id)
         return reaped
@@ -558,7 +597,9 @@ class Reaper:
                 model_id, entry_by_id.get(model_id), "reaper:managed-idle-sweep"
             ):
                 continue
-            unloaded = await self._unload(model_id, reason="reaper:managed-idle-sweep")
+            unloaded = await self._unload(
+                model_id, reason="reaper:managed-idle-sweep", from_snapshot=True
+            )
             if not unloaded:
                 continue
             unloaded_count += 1
@@ -594,7 +635,9 @@ class Reaper:
             size_bytes = self._loaded_size_bytes.get(model_id) or self._loaded_size_bytes.get(
                 self.adapter.base_id(model_id)
             )
-            unloaded = await self._unload(model_id, reason="reaper:external-idle-sweep")
+            unloaded = await self._unload(
+                model_id, reason="reaper:external-idle-sweep", from_snapshot=True
+            )
             self._ext_idle_sweeps.pop(model_id, None)
             self._ext_last_used_seen.pop(model_id, None)
             if not unloaded:
@@ -654,7 +697,9 @@ class Reaper:
                 victim, seen_by_id.get(victim), "reaper:request-free"
             ):
                 continue
-            unloaded = await self._unload(victim, reason="reaper:request-free")
+            unloaded = await self._unload(
+                victim, reason="reaper:request-free", from_snapshot=True
+            )
             if not unloaded:
                 continue
             now = await headroom_mb() if baseline is not None else None
