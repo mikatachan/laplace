@@ -112,13 +112,16 @@ async def test_freshly_listed_model_is_priced_and_admitted_at_once():
 
 
 @pytest.mark.asyncio
-async def test_a_woken_unknown_model_passes_its_wake_on():
+@pytest.mark.parametrize("wake_on_state_change", [False, True])
+async def test_a_woken_unknown_model_passes_its_wake_on(wake_on_state_change):
     # max_concurrent=1: the missing-model request queues before it is priced.
-    # One done() wakes it; it is rejected and must wake the next waiter.
+    # One done() wakes it; it is rejected and must wake the next waiter, also
+    # under wake_on_state_change (whose backstop is far beyond the wait below).
     adapter = CatalogAdapter(costs=COSTS, absent=["absent"])
     broker = ContentionBroker(
         adapter, Reaper(adapter), headroom_mb=Probe(40000), timeout_s=5.0,
         max_concurrent_lms=1, fail_unknown_model=True,
+        wake_on_state_change=wake_on_state_change, backstop_s=60.0,
     )
     assert await broker.admit("bot/a", CTX) == "admit"
     missing = asyncio.create_task(broker.admit("missing/model", CTX, priority="interactive"))

@@ -352,6 +352,7 @@ class ContentionBroker:
                     return self._backpressure(model_id)
                 # Woken by a state change, or the head's backstop: evaluate.
                 evicted_this_cycle = False
+                woken = True
                 continue
 
             try:
