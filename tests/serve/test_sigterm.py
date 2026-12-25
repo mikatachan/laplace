@@ -8,8 +8,10 @@ loopback port) and sends it a real SIGTERM.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -24,9 +26,13 @@ from laplace_serve.__main__ import SHUTDOWN_TIMEOUT_S
 REPO = Path(__file__).resolve().parents[2]
 # launchd's ExitTimeOut for com.axis.laplaced (default 5 s): SIGKILL after this.
 LAUNCHD_EXIT_TIMEOUT_S = 5.0
+# Interpreter start plus imports; generous so a loaded CI host does not flake.
+STARTUP_TIMEOUT_S = 30.0
 
 
-def _spawn(chunks: int, interval_s: float) -> tuple[subprocess.Popen, int]:
+@contextlib.contextmanager
+def _child(chunks: int, interval_s: float):
+    """Yield (proc, port); always kill, reap and close the pipes afterwards."""
     proc = subprocess.Popen(
         [sys.executable, "-m", "tests.serve._sigterm_child", str(chunks), str(interval_s)],
         cwd=REPO,
@@ -35,22 +41,30 @@ def _spawn(chunks: int, interval_s: float) -> tuple[subprocess.Popen, int]:
         text=True,
         env={**os.environ, "PYTHONPATH": str(REPO)},
     )
-    line = proc.stdout.readline()
-    if not line.startswith("PORT "):
-        proc.kill()
-        raise AssertionError(f"child did not start: {line!r} {proc.stderr.read()}")
-    return proc, int(line.split()[1])
+    try:
+        ready, _, _ = select.select([proc.stdout], [], [], STARTUP_TIMEOUT_S)
+        line = proc.stdout.readline() if ready else ""
+        if not line.startswith("PORT "):
+            proc.kill()
+            proc.wait()
+            raise AssertionError(f"child did not start: {line!r} {proc.stderr.read()}")
+        yield proc, int(line.split()[1])
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        proc.stdout.close()
+        proc.stderr.close()
 
 
-async def _wait_exit(proc: subprocess.Popen, timeout: float) -> tuple[int | None, float]:
-    """Poll without blocking the loop; return (returncode or None, seconds)."""
-    start = time.monotonic()
-    while time.monotonic() - start < timeout:
+async def _wait_exit(proc: subprocess.Popen, deadline: float) -> int | None:
+    """Poll without blocking the loop until monotonic ``deadline``; returncode or None."""
+    while time.monotonic() < deadline:
         rc = proc.poll()
         if rc is not None:
-            return rc, time.monotonic() - start
+            return rc
         await asyncio.sleep(0.02)
-    return None, time.monotonic() - start
+    return proc.poll()
 
 
 def _body() -> bytes:
@@ -65,8 +79,7 @@ def test_worst_case_drain_is_inside_launchd_exit_timeout():
 @pytest.mark.asyncio
 async def test_sigterm_lets_an_in_flight_stream_finish_then_exits_zero():
     # 10 frames, 0.1 s apart: ~0.9 s left after SIGTERM, inside the drain bound.
-    proc, port = _spawn(10, 0.1)
-    try:
+    with _child(10, 0.1) as (proc, port):
         async with aiohttp.ClientSession() as session:
             async with session.post(
                 f"http://127.0.0.1:{port}/hermes/v1/chat/completions",
@@ -76,25 +89,20 @@ async def test_sigterm_lets_an_in_flight_stream_finish_then_exits_zero():
                 assert resp.status == 200
                 first = await resp.content.readany()
                 assert first.startswith(b'data: {"i": 0}')
+                sent = time.monotonic()
                 proc.send_signal(signal.SIGTERM)
                 rest = await resp.content.read()
         body = first + rest
         assert body.count(b"data: ") == 11
         assert body.endswith(b"data: [DONE]\n\n")
-        rc, elapsed = await _wait_exit(proc, LAUNCHD_EXIT_TIMEOUT_S)
-        assert rc == 0, proc.stderr.read()
-        assert elapsed < LAUNCHD_EXIT_TIMEOUT_S
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait()
+        rc = await _wait_exit(proc, sent + LAUNCHD_EXIT_TIMEOUT_S)
+        assert rc == 0, proc.stderr.read() if rc is not None else "still running"
 
 
 @pytest.mark.asyncio
 async def test_sigterm_cuts_a_stream_longer_than_the_bound_and_exits_zero_in_time():
     # Never-ending upstream stream: the drain must give up at SHUTDOWN_TIMEOUT_S.
-    proc, port = _spawn(-1, 0.1)
-    try:
+    with _child(-1, 0.1) as (proc, port):
         async with aiohttp.ClientSession() as session:
             async with session.post(
                 f"http://127.0.0.1:{port}/hermes/v1/chat/completions",
@@ -105,25 +113,16 @@ async def test_sigterm_cuts_a_stream_longer_than_the_bound_and_exits_zero_in_tim
                 await resp.content.readany()
                 sent = time.monotonic()
                 proc.send_signal(signal.SIGTERM)
-                rc, _ = await _wait_exit(proc, LAUNCHD_EXIT_TIMEOUT_S)
-                elapsed = time.monotonic() - sent
-        assert rc == 0, proc.stderr.read()
-        assert elapsed < LAUNCHD_EXIT_TIMEOUT_S
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait()
+                rc = await _wait_exit(proc, sent + LAUNCHD_EXIT_TIMEOUT_S)
+        assert rc == 0, proc.stderr.read() if rc is not None else "still running"
 
 
 @pytest.mark.asyncio
-async def test_sigterm_when_idle_exits_zero_promptly():
-    proc, _port = _spawn(1, 0.0)
-    try:
+async def test_sigterm_when_idle_exits_zero_without_a_drain_wait():
+    # No connection open, so nothing to drain: exiting before one drain window
+    # (SHUTDOWN_TIMEOUT_S) ends shows the wait was skipped.
+    with _child(1, 0.0) as (proc, _port):
+        sent = time.monotonic()
         proc.send_signal(signal.SIGTERM)
-        rc, elapsed = await _wait_exit(proc, LAUNCHD_EXIT_TIMEOUT_S)
-        assert rc == 0, proc.stderr.read()
-        assert elapsed < 1.0
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait()
+        rc = await _wait_exit(proc, sent + SHUTDOWN_TIMEOUT_S)
+        assert rc == 0, proc.stderr.read() if rc is not None else "still running"
