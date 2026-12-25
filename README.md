@@ -412,9 +412,10 @@ resident that cannot be evicted: `in-flight`, `busy-sibling` (another instance
 of the same base is in flight), `reserved`, `sibling-reserved`,
 `reported-busy`, or `ineligible` (keep_loaded, loading or external). When a
 wait ends in backpressure the broker logs `decision=backpressure` with that
-request's `last_queue_reason=`. On SIGTERM laplaced shuts down within 3 s
-(`shutdown_timeout`), inside launchd's 5 s exit timeout; requests still
-running are cut.
+request's `last_queue_reason=`. On SIGTERM laplaced stops accepting, lets
+in-flight requests finish for up to 2 s (`shutdown_timeout`), then cancels
+the rest and waits up to 2 s more, so it exits 0 within about 4 s, inside
+launchd's 5 s exit timeout; requests still running are cut.
 
 ### Opt-in: wake queued requests only on a state change
 

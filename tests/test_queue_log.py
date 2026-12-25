@@ -92,6 +92,34 @@ async def test_queue_line_relogs_on_reason_change_and_after_interval(caplog):
 
 
 @pytest.mark.asyncio
+async def test_thousand_rechecks_on_a_fake_clock_log_bounded_lines_and_the_final_decision(caplog):
+    # Card 20039eea: 12 admissions produced 12,379 decision lines. One waiter
+    # re-checked 1,000 times, 1 s apart, stays at one line per interval.
+    adapter, reaper = _idle_pool()
+    probe = Probe(5000)
+    broker = ContentionBroker(adapter, reaper, headroom_mb=probe, timeout_s=30)
+    now = [1000.0]
+    broker._clock = lambda: now[0]
+    tier = PriorityTier.SCHEDULED
+    rechecks = 1000
+    token = broker_mod._ADMISSION_LOG.set(broker_mod._QueueLogState())
+    try:
+        with caplog.at_level(logging.INFO, logger="laplace.broker"):
+            for _ in range(rechecks):
+                assert await broker._try_admit("bot/c", tier, context_length=CTX) is None
+                now[0] += 1.0
+            probe.values = [60000]
+            assert await broker._try_admit("bot/c", tier, context_length=CTX) is not None
+    finally:
+        broker_mod._ADMISSION_LOG.reset(token)
+    decisions = [r.getMessage() for r in caplog.records if "load decision" in r.getMessage()]
+    bound = rechecks // int(broker_mod.QUEUE_LOG_INTERVAL_S) + 1
+    assert 1 <= len(_queue_lines(caplog)) <= bound
+    assert len(decisions) <= bound + 1
+    assert "decision=admit" in decisions[-1]
+
+
+@pytest.mark.asyncio
 async def test_direct_try_admit_without_admission_logs_every_line(caplog):
     adapter, reaper = _idle_pool()
     broker = ContentionBroker(adapter, reaper, headroom_mb=Probe(5000), timeout_s=0.1)
@@ -205,4 +233,5 @@ def test_run_app_gets_shutdown_timeout_below_launchd_exit_timeout(tmp_path, monk
     monkeypatch.setattr(serve_main.web, "run_app", lambda app, **kwargs: calls.append(kwargs))
     serve_main.main(["--config", str(config)])
     (kwargs,) = calls
-    assert 0 < kwargs["shutdown_timeout"] < 5
+    # aiohttp can spend the timeout twice (drain, then cancel and wait).
+    assert 0 < 2 * kwargs["shutdown_timeout"] < 5
