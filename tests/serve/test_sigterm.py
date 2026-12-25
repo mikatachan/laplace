@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import json
 import os
+import plistlib
 import select
 import signal
 import subprocess
@@ -24,10 +25,29 @@ import pytest
 from laplace_serve.__main__ import SHUTDOWN_TIMEOUT_S
 
 REPO = Path(__file__).resolve().parents[2]
-# launchd's ExitTimeOut for com.axis.laplaced (default 5 s): SIGKILL after this.
+# launchd's default ExitTimeOut (5 s): SIGKILL after this. The repo plist sets
+# 10, but the installed job keeps 5 until the operator reinstalls it.
 LAUNCHD_EXIT_TIMEOUT_S = 5.0
 # Interpreter start plus imports; generous so a loaded CI host does not flake.
 STARTUP_TIMEOUT_S = 30.0
+
+
+def _read_ready_line(proc: subprocess.Popen, deadline: float) -> bytes:
+    """Read stdout until a newline or ``deadline``; select alone only proves some bytes."""
+    fd = proc.stdout.fileno()
+    buf = b""
+    while b"\n" not in buf:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        ready, _, _ = select.select([fd], [], [], remaining)
+        if not ready:
+            break
+        chunk = os.read(fd, 4096)
+        if not chunk:  # EOF: the child exited
+            break
+        buf += chunk
+    return buf
 
 
 @contextlib.contextmanager
@@ -38,16 +58,15 @@ def _child(chunks: int, interval_s: float):
         cwd=REPO,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        bufsize=0,
         env={**os.environ, "PYTHONPATH": str(REPO)},
     )
     try:
-        ready, _, _ = select.select([proc.stdout], [], [], STARTUP_TIMEOUT_S)
-        line = proc.stdout.readline() if ready else ""
-        if not line.startswith("PORT "):
+        line = _read_ready_line(proc, time.monotonic() + STARTUP_TIMEOUT_S)
+        if not (line.startswith(b"PORT ") and line.endswith(b"\n")):
             proc.kill()
             proc.wait()
-            raise AssertionError(f"child did not start: {line!r} {proc.stderr.read()}")
+            raise AssertionError(f"child did not start: {line!r} {_stderr(proc)}")
         yield proc, int(line.split()[1])
     finally:
         if proc.poll() is None:
@@ -57,14 +76,24 @@ def _child(chunks: int, interval_s: float):
         proc.stderr.close()
 
 
+def _stderr(proc: subprocess.Popen) -> str:
+    """Child stderr; call only once the child has exited."""
+    return proc.stderr.read().decode(errors="replace")
+
+
 async def _wait_exit(proc: subprocess.Popen, deadline: float) -> int | None:
-    """Poll without blocking the loop until monotonic ``deadline``; returncode or None."""
-    while time.monotonic() < deadline:
+    """Returncode if the child exits before monotonic ``deadline``, else None.
+
+    An exit observed only after the deadline counts as a miss: launchd would
+    already have sent SIGKILL.
+    """
+    while True:
         rc = proc.poll()
+        if time.monotonic() >= deadline:
+            return None
         if rc is not None:
             return rc
         await asyncio.sleep(0.02)
-    return proc.poll()
 
 
 def _body() -> bytes:
@@ -74,6 +103,12 @@ def _body() -> bytes:
 def test_worst_case_drain_is_inside_launchd_exit_timeout():
     # aiohttp waits up to the timeout for a handler, then again after cancelling it.
     assert 2 * SHUTDOWN_TIMEOUT_S < LAUNCHD_EXIT_TIMEOUT_S
+
+
+def test_repo_plist_exit_timeout_leaves_margin_over_the_drain():
+    with open(REPO / "deploy" / "com.axis.laplaced.plist", "rb") as fh:
+        plist = plistlib.load(fh)
+    assert plist["ExitTimeOut"] >= 2 * (2 * SHUTDOWN_TIMEOUT_S)
 
 
 @pytest.mark.asyncio
@@ -91,12 +126,15 @@ async def test_sigterm_lets_an_in_flight_stream_finish_then_exits_zero():
                 assert first.startswith(b'data: {"i": 0}')
                 sent = time.monotonic()
                 proc.send_signal(signal.SIGTERM)
-                rest = await resp.content.read()
+                # Bounded from SIGTERM, so a body that never ends cannot hide a slow exit.
+                rest = await asyncio.wait_for(
+                    resp.content.read(), sent + LAUNCHD_EXIT_TIMEOUT_S - time.monotonic()
+                )
         body = first + rest
         assert body.count(b"data: ") == 11
         assert body.endswith(b"data: [DONE]\n\n")
         rc = await _wait_exit(proc, sent + LAUNCHD_EXIT_TIMEOUT_S)
-        assert rc == 0, proc.stderr.read() if rc is not None else "still running"
+        assert rc == 0, _stderr(proc) if rc is not None else "no exit before the deadline"
 
 
 @pytest.mark.asyncio
@@ -114,7 +152,7 @@ async def test_sigterm_cuts_a_stream_longer_than_the_bound_and_exits_zero_in_tim
                 sent = time.monotonic()
                 proc.send_signal(signal.SIGTERM)
                 rc = await _wait_exit(proc, sent + LAUNCHD_EXIT_TIMEOUT_S)
-        assert rc == 0, proc.stderr.read() if rc is not None else "still running"
+        assert rc == 0, _stderr(proc) if rc is not None else "no exit before the deadline"
 
 
 @pytest.mark.asyncio
@@ -125,4 +163,4 @@ async def test_sigterm_when_idle_exits_zero_without_a_drain_wait():
         sent = time.monotonic()
         proc.send_signal(signal.SIGTERM)
         rc = await _wait_exit(proc, sent + SHUTDOWN_TIMEOUT_S)
-        assert rc == 0, proc.stderr.read() if rc is not None else "still running"
+        assert rc == 0, _stderr(proc) if rc is not None else "no exit before the deadline"

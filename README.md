@@ -415,7 +415,9 @@ wait ends in backpressure the broker logs `decision=backpressure` with that
 request's `last_queue_reason=`. On SIGTERM laplaced stops accepting, lets
 in-flight requests finish for up to 2 s (`shutdown_timeout`), then cancels
 the rest and waits up to 2 s more, so it exits 0 within about 4 s, inside
-launchd's 5 s exit timeout; requests still running are cut.
+launchd's 5 s exit timeout; requests still running are cut. The repo plist
+sets `ExitTimeOut` to 10 s for margin; it applies only after the plist is
+reinstalled with `deploy/install-launchd.sh`.
 
 ### Opt-in: wake queued requests only on a state change
 
