@@ -104,8 +104,8 @@ auth_command = ["credential-helper", "read", "shinobi"]
 ```
 
 Remote host state and per-model state are available at `GET /fleet/status`.
-Model-level failures (`upstream-5xx`, `first-byte`, and
-`upstream-inband-error`) mark only that backend/model pair DOWN; connection
+Model-level failures (`upstream-5xx` and `first-byte`) mark only that
+backend/model pair DOWN; in-band errors leave health unchanged. Connection
 failures, request authentication failures, and `probe-connect` mark the whole
 backend host DOWN. Two successful probes, 120 seconds apart, recover host and
 model states. `probe-timeout` is

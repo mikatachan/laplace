@@ -99,12 +99,12 @@ async def test_cr_only_sse_error_detected():
 
 
 @pytest.mark.asyncio
-async def test_inband_error_downs_model():
+async def test_inband_error_preserves_model_health():
     response = Response(200, [b'{"error":"bad"}', b''])
     backend = backend_for(response)
     result = await backend.forward(request(), '/', b'', 'm', False)
     assert result.failure_reason == 'upstream-inband-error'
-    assert (backend.ensure_model('m').state, backend.ensure_model('m').reason) == ('DOWN', 'upstream-inband-error')
+    assert (backend.ensure_model('m').state, backend.ensure_model('m').reason) == ('UP', None)
 
 
 @pytest.mark.asyncio

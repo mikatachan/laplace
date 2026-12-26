@@ -359,7 +359,6 @@ class RemoteBackend:
                 return AttemptResult(failure_reason="first-byte", upstream_status=response.status)
             if inband_error:
                 response.close()
-                self.record_request_failure("upstream-inband-error", model)
                 return AttemptResult(
                     failure_reason="upstream-inband-error",
                     upstream_status=response.status,

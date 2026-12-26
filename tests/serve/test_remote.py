@@ -396,14 +396,14 @@ async def test_inband_error_falls_back_before_commit(stream, caplog):
             )
             assert (await response.json()) == {"backend": "axis"}
             assert backend.snapshot()["models"]["m"] == {
-                "state": "DOWN",
-                "reason": "upstream-inband-error",
-                "consecutive_failures": 1,
+                "state": "UP",
+                "reason": None,
+                "consecutive_failures": 0,
             }
             retry = await harness.client.post(
                 "/bot/v1/chat/completions", json={"model": "m"}
             )
-            assert (await retry.json()) == {"backend": "axis"}
+            assert (await retry.json()) == {"backend": "remote"}
     finally:
         await remote_server.close()
 
@@ -412,7 +412,7 @@ async def test_inband_error_falls_back_before_commit(stream, caplog):
         "reason=fallback:upstream-inband-error upstream_status=200" in message
         for message in messages
     )
-    assert sum("reason=served" in message for message in messages) == 0
+    assert sum("reason=served" in message for message in messages) == 1
 
 
 @pytest.mark.asyncio
