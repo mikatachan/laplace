@@ -307,7 +307,7 @@ async def _route(
                 request, origin, tier, model, stream, ctx, forwarded_body, need_ctx
             )
         result = await request.app[FLEET].backends[backend_name].forward(
-            request, _upstream_path(request), forwarded_body
+            request, _upstream_path(request), forwarded_body, model, stream
         )
         if result.response is not None:
             log.info(
@@ -318,11 +318,12 @@ async def _route(
             )
             return result.response
         log.info(
-            "route origin=%s model=%s backend=%s reason=fallback:%s",
+            "route origin=%s model=%s backend=%s reason=fallback:%s upstream_status=%s",
             origin,
             model or "-",
             backend_name,
             result.failure_reason,
+            result.upstream_status,
         )
     return web.json_response({"error": "no backend available"}, status=502)
 
