@@ -317,23 +317,14 @@ async def _route(
                 backend_name,
             )
             return result.response
-        if result.failure_message is None:
-            log.info(
-                "route origin=%s model=%s backend=%s reason=fallback:%s",
-                origin,
-                model or "-",
-                backend_name,
-                result.failure_reason,
-            )
-        else:
-            log.info(
-                "route origin=%s model=%s backend=%s reason=fallback:%s message=%s",
-                origin,
-                model or "-",
-                backend_name,
-                result.failure_reason,
-                result.failure_message,
-            )
+        log.info(
+            "route origin=%s model=%s backend=%s reason=fallback:%s upstream_status=%s",
+            origin,
+            model or "-",
+            backend_name,
+            result.failure_reason,
+            result.upstream_status,
+        )
     return web.json_response({"error": "no backend available"}, status=502)
 
 

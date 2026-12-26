@@ -109,9 +109,8 @@ Model-level failures (`upstream-5xx`, `first-byte`, and
 failures, request authentication failures, and `probe-connect` mark the whole
 backend host DOWN. Two successful probes, 120 seconds apart, recover host and
 model states. `probe-timeout` is
-reported separately from `probe-connect`. HTTP 400/404/429 and 5xx fallbacks
-include a sanitized, length-limited upstream error message in the route log;
-the in-band reason does the same. Omitting `[placement]` performs no credential
+reported separately from `probe-connect`. Fallback route logs include the
+upstream HTTP status when available, without logging upstream response bodies. Omitting `[placement]` performs no credential
 command, probe, or remote request.
 
 For a 2xx non-stream response, laplaced inspects the response body before

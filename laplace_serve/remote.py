@@ -24,18 +24,15 @@ PROBE_TIMEOUT_S = 10.0
 PROBE_COLD_TIMEOUT_S = 60.0
 QUEUE_TIMEOUT_S = 10.0
 FIRST_BYTE_TIMEOUT_S = 120.0
-UPSTREAM_ERROR_TIMEOUT_S = 3.0
 FALLBACK_HTTP_STATUSES = frozenset({400, 404, 429})
 PRECOMMIT_EVENT_LIMIT = 64 * 1024
-UPSTREAM_ERROR_READ_LIMIT = 8 * 1024
-UPSTREAM_ERROR_LOG_LIMIT = 160
 
 
 @dataclass(frozen=True)
 class AttemptResult:
     response: web.StreamResponse | None = None
     failure_reason: str | None = None
-    failure_message: str | None = None
+    upstream_status: int | None = None
 
 
 @dataclass
@@ -336,22 +333,21 @@ class RemoteBackend:
                 response.close()
                 await self._refresh_credential()
                 self.record_request_failure("auth", host_wide=True)
-                return AttemptResult(failure_reason="auth")
+                return AttemptResult(failure_reason="auth", upstream_status=401)
             if response.status in FALLBACK_HTTP_STATUSES:
                 status = response.status
-                message = await _bounded_upstream_error_message(response)
                 response.close()
                 reason = f"upstream-{status}"
-                return AttemptResult(failure_reason=reason, failure_message=message)
+                return AttemptResult(failure_reason=reason, upstream_status=status)
             if 500 <= response.status <= 599:
-                message = await _bounded_upstream_error_message(response)
+                status = response.status
                 response.close()
                 self.record_request_failure("upstream-5xx", model)
                 return AttemptResult(
-                    failure_reason="upstream-5xx", failure_message=message
+                    failure_reason="upstream-5xx", upstream_status=status
                 )
             try:
-                first_chunk, error_message = await asyncio.wait_for(
+                first_chunk, inband_error = await asyncio.wait_for(
                     _inspect_precommit_response(response, stream)
                     if 200 <= response.status < 300
                     else _read_passthrough_chunk(response),
@@ -360,13 +356,13 @@ class RemoteBackend:
             except (aiohttp.ClientError, asyncio.TimeoutError):
                 response.close()
                 self.record_request_failure("first-byte", model)
-                return AttemptResult(failure_reason="first-byte")
-            if error_message is not None:
+                return AttemptResult(failure_reason="first-byte", upstream_status=response.status)
+            if inband_error:
                 response.close()
                 self.record_request_failure("upstream-inband-error", model)
                 return AttemptResult(
                     failure_reason="upstream-inband-error",
-                    failure_message=error_message,
+                    upstream_status=response.status,
                 )
         except asyncio.TimeoutError:
             if response is not None:
@@ -415,7 +411,7 @@ def _is_header_safe_token(value: str) -> bool:
 
 async def _inspect_precommit_response(
     response: aiohttp.ClientResponse, stream: bool
-) -> tuple[bytes, str | None]:
+) -> tuple[bytes, bool]:
     if not stream:
         buffered = bytearray()
         while len(buffered) < PRECOMMIT_EVENT_LIMIT:
@@ -424,9 +420,9 @@ async def _inspect_precommit_response(
             )
             if not chunk:
                 body = bytes(buffered)
-                return body, _error_message_from_bytes(body)
+                return body, _has_error_from_bytes(body)
             buffered.extend(chunk)
-        return bytes(buffered), None
+        return bytes(buffered), False
 
     content_type = response.headers.get("Content-Type", "").lower()
     buffered = bytearray()
@@ -449,7 +445,7 @@ async def _inspect_precommit_response(
             scan_pos = len(buffered)
             if boundary:
                 candidate = bytes(buffered)
-                return candidate, _error_message_from_bytes(
+                return candidate, _has_error_from_bytes(
                     _first_sse_event(candidate)
                 )
             continue
@@ -460,7 +456,7 @@ async def _inspect_precommit_response(
                         continue
                     json_started = True
                     if byte not in (ord("{"), ord("[")):
-                        return bytes(buffered), None
+                        return bytes(buffered), False
                     json_depth = 1
                     continue
                 if json_string:
@@ -478,24 +474,24 @@ async def _inspect_precommit_response(
                     json_depth -= 1
                     if json_depth == 0:
                         candidate = bytes(buffered)
-                        complete, message = _first_json_value(candidate)
+                        complete, inband_error = _first_json_value(candidate)
                         if complete:
-                            return candidate, message
-                        break
+                            return candidate, inband_error
+                        return candidate, False
             continue
         candidate = bytes(buffered)
-        return candidate, _error_message_from_bytes(candidate)
+        return candidate, _has_error_from_bytes(candidate)
     candidate = bytes(buffered)
     if "text/event-stream" in content_type:
         event = _first_sse_event(candidate)
-        return candidate, _error_message_from_bytes(event) if event else None
-    return candidate, _error_message_from_bytes(candidate)
+        return candidate, _has_error_from_bytes(event) if event else False
+    return candidate, _has_error_from_bytes(candidate)
 
 
 async def _read_passthrough_chunk(
     response: aiohttp.ClientResponse,
-) -> tuple[bytes, None]:
-    return await response.content.read(PRECOMMIT_EVENT_LIMIT), None
+) -> tuple[bytes, bool]:
+    return await response.content.read(PRECOMMIT_EVENT_LIMIT), False
 
 
 def _first_sse_event(body: bytes) -> bytes | None:
@@ -510,81 +506,27 @@ def _first_sse_event(body: bytes) -> bytes | None:
     return b"\n".join(data)
 
 
-def _first_json_value(body: bytes) -> tuple[bool, str | None]:
+def _first_json_value(body: bytes) -> tuple[bool, bool]:
     try:
         text = body.decode("utf-8")
         value, _ = json.JSONDecoder().raw_decode(text.lstrip())
     except (UnicodeDecodeError, RecursionError, ValueError):
-        return False, None
-    return True, _error_message_from_value(value)
+        return False, False
+    return True, _has_error_from_value(value)
 
 
-async def _upstream_error_message(response: aiohttp.ClientResponse) -> str | None:
-    body = await response.content.read(UPSTREAM_ERROR_READ_LIMIT + 1)
-    content_type = response.headers.get("Content-Type", "").lower()
-    return _error_message_from_bytes(
-        body[:UPSTREAM_ERROR_READ_LIMIT], text_fallback="json" not in content_type
-    )
-
-
-async def _bounded_upstream_error_message(
-    response: aiohttp.ClientResponse,
-) -> str | None:
-    try:
-        return await asyncio.wait_for(
-            _upstream_error_message(response), timeout=UPSTREAM_ERROR_TIMEOUT_S
-        )
-    except (aiohttp.ClientError, asyncio.TimeoutError):
-        return None
-
-
-def _error_message_from_bytes(
-    body: bytes | None, *, text_fallback: bool = False
-) -> str | None:
+def _has_error_from_bytes(body: bytes | None) -> bool:
     if not body:
-        return None
+        return False
     try:
         value = json.loads(body)
     except (UnicodeDecodeError, RecursionError, ValueError):
-        if not text_fallback:
-            return None
-        return _sanitize_error_message(body.decode("utf-8", errors="replace"))
-    return _error_message_from_value(value)
+        return False
+    return _has_error_from_value(value)
 
 
-def _error_message_from_value(value: object) -> str | None:
-    if not isinstance(value, dict) or "error" not in value:
-        return None
-    error = value["error"]
-    if not error:
-        return None
-    if isinstance(error, str):
-        return _sanitize_error_message(error)
-    if isinstance(error, dict) and isinstance(error.get("message"), str):
-        return _sanitize_error_message(error["message"])
-    return "upstream returned an error object"
-
-
-def _sanitize_error_message(message: str) -> str:
-    message = re.sub(
-        r"\x1b(?:\][^\x07]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])",
-        "",
-        message,
-    )
-    message = re.sub(r"(?i)\b(bearer|basic)\s+[^\s\"']+", r"\1 [redacted]", message)
-    message = re.sub(
-        r'''(?i)(["']?(?:authorization|api[-_ ]?key|(?:access[_-]?)?token|password)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,}]+)''',
-        lambda match: match.group(1).split(":")[0].split("=")[0].strip()
-        + "=[redacted]",
-        message,
-    )
-    message = re.sub(r"(?i)\bsk-[A-Za-z0-9_:-]+", "[redacted]", message)
-    message = re.sub(r"\b[A-Za-z0-9_-]{16,}:[A-Za-z0-9_:-]{8,}\b", "[redacted]", message)
-    message = re.sub(r"\b[A-Za-z0-9_-]{32,}\b", "[redacted]", message)
-    message = " ".join(message.split())
-    if len(message) > UPSTREAM_ERROR_LOG_LIMIT:
-        return message[: UPSTREAM_ERROR_LOG_LIMIT - 3] + "..."
-    return message
+def _has_error_from_value(value: object) -> bool:
+    return isinstance(value, dict) and bool(value.get("error"))
 
 
 class RemoteFleet:

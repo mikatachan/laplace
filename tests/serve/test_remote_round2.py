@@ -8,22 +8,6 @@ import laplace_serve.remote as remote
 from laplace_serve.config import RemoteBackendConfig
 
 
-@pytest.mark.parametrize(('message', 'secret'), [
-    ('Unauthorized: invalid API key provided: sk-lm-Ab12Cd34:Ef56Gh78', 'sk-lm-Ab12Cd34:Ef56Gh78'),
-    ('Unauthorized: invalid API key=[redacted] sk-lm-Ab12Cd34:Ef56Gh78', 'sk-lm-Ab12Cd34:Ef56Gh78'),
-    ('Invalid credential sk-lm-Ab12Cd34:Ef56Gh78Ij90Kl12Mn34', 'sk-lm-Ab12Cd34:Ef56Gh78Ij90Kl12Mn34'),
-    ('access_token=hunter2 bad', 'hunter2'),
-    ('"password": "secret"', 'secret'),
-    ('Authorization: Basic dXNlcjpwYXNz', 'dXNlcjpwYXNz'),
-])
-def test_redacts_credentials(message, secret):
-    assert secret not in remote._sanitize_error_message(message)
-
-
-def test_token_limit_message_is_preserved():
-    assert remote._sanitize_error_message('token limit reached') == 'token limit reached'
-
-
 class Content:
     def __init__(self, chunks):
         self.chunks = iter(chunks)
@@ -110,7 +94,7 @@ async def test_queued_request_rechecks_model_health():
 async def test_cr_only_sse_error_detected():
     response = Response(200, [b'data: {"error":"bad"}\r\r', None], 'text/event-stream')
     body, message = await asyncio.wait_for(remote._inspect_precommit_response(response, True), 0.3)
-    assert message == 'bad'
+    assert message is True
     assert body.endswith(b'\r\r')
 
 
@@ -135,7 +119,7 @@ async def test_stream_json_error_is_not_reparsed_per_chunk(monkeypatch):
     body = b'{"error":{"message":"bad"}}'
     response = Response(200, [bytes([b]) for b in body])
     _, message = await remote._inspect_precommit_response(response, True)
-    assert message == 'bad'
+    assert message is True
     assert calls <= 1
 
 
@@ -152,7 +136,7 @@ async def test_oversized_sse_is_not_reparsed_per_chunk(monkeypatch):
     response = Response(200, [body[i:i + 256] for i in range(0, len(body), 256)], 'text/event-stream')
     buffered, message = await remote._inspect_precommit_response(response, True)
     assert len(buffered) >= remote.PRECOMMIT_EVENT_LIMIT
-    assert message is None
+    assert message is False
     assert calls <= 1
 
 
@@ -173,3 +157,24 @@ async def test_stalled_sse_peek_times_out_and_downs_model(monkeypatch):
     assert response.closed
     assert backend.ensure_model('m').state == 'DOWN'
     assert calls <= 1
+
+
+@pytest.mark.asyncio
+async def test_malformed_stream_json_returns_without_second_read():
+    response = Response(200, [b"{]", None])
+    body, error = await asyncio.wait_for(
+        remote._inspect_precommit_response(response, True), 0.3
+    )
+    assert body == b"{]"
+    assert error is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 404, 429, 500, 503])
+async def test_fallback_status_does_not_read_body(status):
+    response = Response(status, [None])
+    response.content.read = AsyncMock(side_effect=AssertionError("body read"))
+    result = await backend_for(response).forward(request(), '/', b'', 'm', False)
+    assert result.upstream_status == status
+    assert response.closed
+    response.content.read.assert_not_awaited()

@@ -409,7 +409,7 @@ async def test_inband_error_falls_back_before_commit(stream, caplog):
 
     messages = [record.getMessage() for record in caplog.records]
     assert any(
-        "reason=fallback:upstream-inband-error message=context too long" in message
+        "reason=fallback:upstream-inband-error upstream_status=200" in message
         for message in messages
     )
     assert sum("reason=served" in message for message in messages) == 0
@@ -505,13 +505,7 @@ def test_non_stream_json_decoder_error_does_not_escape(monkeypatch, error):
 
     monkeypatch.setattr(remote_module.json, "loads", fail_to_decode)
 
-    assert remote_module._error_message_from_bytes(b"{}") is None
-
-
-def test_sanitizes_bare_bearer_secret():
-    assert remote_module._sanitize_error_message("Bearer hunter2secret") == (
-        "Bearer [redacted]"
-    )
+    assert remote_module._has_error_from_bytes(b"{}") is False
 
 
 @pytest.mark.asyncio
@@ -816,26 +810,27 @@ def test_two_probe_successes_recover_host_and_model_state():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("status", "reason"), [(400, "upstream-400"), (503, "upstream-5xx")]
-)
-async def test_upstream_error_log_is_sanitized_and_truncated(
-    status, reason, caplog
-):
-    secret = "hunter2secret"
-    bearer_secret = "sk-lm-Ab12Cd34:Ef56Gh78Ij90Kl12Mn34"
-    long_tail = "ordinary upstream detail " * 20
-
+@pytest.mark.parametrize("kind,status,reason", [
+    ("http", 400, "upstream-400"),
+    ("http", 503, "upstream-5xx"),
+    ("json", 200, "upstream-inband-error"),
+    ("sse", 200, "upstream-inband-error"),
+])
+@pytest.mark.parametrize("detail", [
+    'Bearer "my-secret"',
+    'Authorization: Bearer "my-secret"',
+    'invalid password hunter2',
+    'bad api_key mysecret123',
+    'test-key',
+    '"test-key"',
+    'please summarise my medical notes',
+])
+async def test_upstream_body_never_appears_in_route_log(kind, status, reason, detail, caplog):
     async def remote_chat(_request):
-        return web.json_response(
-            {
-                "error": (
-                    f"bad\npassword: {secret} \x1b[31m"
-                    f"Authorization: Bearer {bearer_secret}\x1b[0m {long_tail}"
-                )
-            },
-            status=status,
-        )
+        payload = json.dumps({"error": {"message": detail}})
+        if kind == "sse":
+            return web.Response(text=f"data: {payload}\n\n", content_type="text/event-stream")
+        return web.Response(text=payload, status=status, content_type="application/json")
 
     async def axis_chat(_request):
         return web.json_response({"backend": "axis"})
@@ -851,25 +846,23 @@ async def test_upstream_error_log_is_sanitized_and_truncated(
             upstream_app=axis_app,
             config=_config(str(remote_server.make_url("")).rstrip("/")),
         ) as harness:
-            harness.client.app[FLEET].backends["shinobi"].state = "UP"
+            backend = harness.client.app[FLEET].backends["shinobi"]
+            backend.state = "UP"
+            backend._credential = "test-key"
             response = await harness.client.post(
-                "/bot/v1/chat/completions", json={"model": "m"}
+                "/bot/v1/chat/completions", json={"model": "m", "stream": kind == "sse"}
             )
             assert (await response.json())["backend"] == "axis"
     finally:
         await remote_server.close()
 
     fallback = next(
-        record.getMessage()
-        for record in caplog.records
+        record.getMessage() for record in caplog.records
         if f"reason=fallback:{reason}" in record.getMessage()
     )
-    assert secret not in fallback
-    assert bearer_secret not in fallback
-    assert "\x1b" not in fallback
-    assert "\n" not in fallback
-    assert "Authorization=[redacted]" in fallback
-    assert fallback.endswith("...")
+    assert f"upstream_status={status}" in fallback
+    for forbidden in ("my-secret", "hunter2", "mysecret123", "test-key", "medical notes"):
+        assert forbidden not in fallback
 
 
 @pytest.mark.asyncio
