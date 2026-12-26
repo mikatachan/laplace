@@ -519,7 +519,7 @@ Known race (accepted 2026-12-25, card 9d544e08): adoption runs once, on the
 startup snapshot. On restart the old laplaced cancels an in-flight load after
 the shutdown timeout, and LM Studio may still finish it. A load that lands
 after the snapshot is not adopted: it stays external, is not offered for
-eviction, and leaves only through the external-idle sweep (300 s idle by
+eviction, and is normally removed by the external-idle sweep (300 s idle by
 `lastUsedTime`, two sweeps). A request needing that memory waits meanwhile. It
 stays external unless a request for that model is admitted (which marks it
 managed) or duplicate reaping removes it as an idle duplicate. If the runtime

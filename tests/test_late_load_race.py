@@ -4,8 +4,9 @@ On restart the old laplaced cancels an in-flight load after the shutdown
 timeout, but LM Studio may still finish it. If it finishes after
 adopt_resident ran, the new process never claims it. Accepted and documented
 2026-12-25: such a model is not managed, not evictable for admission, and
-leaves only through the external-idle sweep. With no lastUsedTime from the
-runtime that sweep never meets its streak, so the model stays until restart.
+is normally removed by the external-idle sweep. With no lastUsedTime from the
+runtime that sweep never meets its streak; it then stays until a request for it
+is admitted, duplicate reaping removes it, or laplaced restarts.
 """
 
 from __future__ import annotations
