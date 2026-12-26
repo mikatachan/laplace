@@ -515,6 +515,17 @@ narrows, but cannot close, the window in which an outside client starts work
 just before `lms unload`. A failed listing is
 logged and startup continues. Rollback: remove the line and restart laplaced.
 
+Known race (accepted 2026-12-25, card 9d544e08): adoption runs once, on the
+startup snapshot. On restart the old laplaced cancels an in-flight load after
+the shutdown timeout, and LM Studio may still finish it. A load that lands
+after the snapshot is not adopted: it stays external, is not offered for
+eviction, and is normally removed by the external-idle sweep (300 s idle by
+`lastUsedTime`, two sweeps). A request needing that memory waits meanwhile. It
+stays external unless a request for that model is admitted (which marks it
+managed) or duplicate reaping removes it as an idle duplicate. If the runtime
+reports no `lastUsedTime`, the external-idle sweep never reaps it.
+`tests/test_late_load_race.py` pins this.
+
 ## Prior art / where Laplace fits
 
 See the assessment in `docs/`. Closest adjacent tools: **llama-swap** (own-process idle TTL), **ConductorAPI** (multi-runtime budgets+priority, early-stage), **ollamaMQ** (Ollama request-priority proxy), **LocalAI** (LRU + idle watchdog). None do external-tenant-aware reaping.

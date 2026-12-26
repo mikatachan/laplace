@@ -289,6 +289,17 @@ class Reaper:
         Adopting them makes idle ones evictable again. Trade-off: a model that
         a client outside laplaced loaded is adopted too, and then follows the
         managed-idle TTL instead of the runtime's lastUsedTime.
+
+        Known race (accepted 2026-12-25, card 9d544e08): this runs once, on
+        the startup snapshot. A load the previous process cancelled at
+        shutdown may still finish in LM Studio after that snapshot. Such a
+        model is never adopted: it stays external, not evictable for
+        admission, and is normally removed by the external-idle sweep. Cost: a
+        request needing that memory waits. It stays external unless a request
+        for that model is admitted (first touch marks it managed) or
+        reap_duplicates removes it as an idle duplicate. If the runtime
+        reports no lastUsedTime, the external-idle sweep never reaps it.
+        Pinned by tests/test_late_load_race.py.
         """
         adopted: list[str] = []
         for entry in entries:
