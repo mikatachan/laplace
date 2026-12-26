@@ -104,10 +104,11 @@ auth_command = ["credential-helper", "read", "shinobi"]
 ```
 
 Remote host state and per-model state are available at `GET /fleet/status`.
-Model-level failures (`auth`, `upstream-5xx`, `first-byte`, and
+Model-level failures (`upstream-5xx`, `first-byte`, and
 `upstream-inband-error`) mark only that backend/model pair DOWN; connection
-failures and `probe-connect` mark the whole backend host DOWN. Two successful
-probes, 120 seconds apart, recover host and model states. `probe-timeout` is
+failures, request authentication failures, and `probe-connect` mark the whole
+backend host DOWN. Two successful probes, 120 seconds apart, recover host and
+model states. `probe-timeout` is
 reported separately from `probe-connect`. HTTP 400/404/429 and 5xx fallbacks
 include a sanitized, length-limited upstream error message in the route log;
 the in-band reason does the same. Omitting `[placement]` performs no credential
