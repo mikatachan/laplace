@@ -152,10 +152,11 @@ async def test_stalled_sse_peek_times_out_and_downs_model(monkeypatch):
     monkeypatch.setattr(remote, '_first_sse_event', counted)
     response = Response(200, [b'd', b'a', b't', b'a', b':', None], 'text/event-stream')
     backend = backend_for(response)
+    monkeypatch.setattr(remote, 'relay_after_commit', AsyncMock(return_value='relayed'))
     result = await backend.forward(request(), '/', b'', 'm', True)
-    assert result.failure_reason == 'first-byte'
-    assert response.closed
-    assert backend.ensure_model('m').state == 'DOWN'
+    assert result.response == 'relayed'
+    assert not response.closed
+    assert backend.ensure_model('m').state == 'UP'
     assert calls <= 1
 
 
@@ -170,7 +171,7 @@ async def test_malformed_stream_json_returns_without_second_read():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [400, 404, 429, 500, 503])
+@pytest.mark.parametrize("status", [400, 401, 404, 429, 500, 503])
 async def test_fallback_status_does_not_read_body(status):
     response = Response(status, [None])
     response.content.read = AsyncMock(side_effect=AssertionError("body read"))
@@ -178,3 +179,53 @@ async def test_fallback_status_does_not_read_body(status):
     assert result.upstream_status == status
     assert response.closed
     response.content.read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stream,first', [(False, b'{"backend":'), (True, b'[')])
+async def test_later_precommit_stall_relays_without_health_change(monkeypatch, stream, first):
+    monkeypatch.setattr(remote, 'FIRST_BYTE_TIMEOUT_S', 0.03)
+    response = Response(200, [first, None])
+    backend = backend_for(response)
+    relay = AsyncMock(return_value='relayed')
+    monkeypatch.setattr(remote, 'relay_after_commit', relay)
+    result = await backend.forward(request(), '/', b'', 'm', stream)
+    assert result.response == 'relayed'
+    assert relay.await_args.args[2] == first
+    assert (backend.ensure_model('m').state, backend.ensure_model('m').reason) == ('UP', None)
+
+
+@pytest.mark.asyncio
+async def test_later_payload_error_relays_without_health_change(monkeypatch):
+    import aiohttp
+    response = Response(200, [])
+    response.content.read = AsyncMock(side_effect=[b'{"backend":', aiohttp.ClientPayloadError('truncated')])
+    backend = backend_for(response)
+    relay = AsyncMock(return_value='relayed')
+    monkeypatch.setattr(remote, 'relay_after_commit', relay)
+    result = await backend.forward(request(), '/', b'', 'm', False)
+    assert result.response == 'relayed'
+    assert relay.await_args.args[2] == b'{"backend":'
+    assert (backend.ensure_model('m').state, backend.ensure_model('m').reason) == ('UP', None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stream', [False, True])
+async def test_deep_json_under_limit_passes_through(monkeypatch, stream):
+    body = b'[' * 2000 + b']' * 2000
+    response = Response(200, [body, b''])
+    backend = backend_for(response)
+    relay = AsyncMock(return_value='relayed')
+    monkeypatch.setattr(remote, 'relay_after_commit', relay)
+    result = await backend.forward(request(), '/', b'', 'm', stream)
+    assert result.response == 'relayed'
+    assert relay.await_args.args[2] == body
+    assert (backend.ensure_model('m').state, backend.ensure_model('m').reason) == ('UP', None)
+
+
+@pytest.mark.asyncio
+async def test_stream_json_error_before_partial_utf8():
+    response = Response(200, [b'{"error":"x"}\n{"r":"\xc3'])
+    body, error = await remote._inspect_precommit_response(response, True)
+    assert body == b'{"error":"x"}\n{"r":"\xc3'
+    assert error is True

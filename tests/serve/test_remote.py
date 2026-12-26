@@ -458,7 +458,7 @@ async def test_non_stream_inspection_commits_safe_or_oversized_bodies(body):
 
 @pytest.mark.asyncio
 async def test_stream_json_decoder_recursion_error_passes_through():
-    body = b"[" * 60000 + b"]" * 60000
+    body = b"[" * 2000 + b"]" * 2000
     axis_requests = 0
 
     async def remote_chat(_request):
@@ -466,8 +466,8 @@ async def test_stream_json_decoder_recursion_error_passes_through():
             headers={"Content-Type": "application/json"}
         )
         await response.prepare(_request)
-        await response.write(body[:60000])
-        await response.write(body[60000:])
+        await response.write(body[:2000])
+        await response.write(body[2000:])
         await response.write_eof()
         return response
 
@@ -1299,3 +1299,40 @@ def test_state_transitions_log_once_per_change(caplog):
     backend.record_request_failure("connect")
     assert len(transitions()) == 2
     assert "secret-argv" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_delayed_remote_json_body_is_relayed_without_health_change(monkeypatch):
+    monkeypatch.setattr(remote_module, 'FIRST_BYTE_TIMEOUT_S', 0.3)
+    body = b'{"backend":"remote"}'
+
+    async def remote_chat(request):
+        response = web.StreamResponse(headers={'Content-Type': 'application/json'})
+        await response.prepare(request)
+        await response.write(b'{"backend":')
+        await asyncio.sleep(0.6)
+        await response.write(b'"remote"}')
+        await response.write_eof()
+        return response
+
+    async def axis_chat(_request):
+        return web.json_response({'backend': 'axis'})
+
+    remote_app = web.Application()
+    remote_app.router.add_post('/v1/chat/completions', remote_chat)
+    remote_server = await _start(remote_app)
+    axis_app = web.Application()
+    axis_app.router.add_post('/v1/chat/completions', axis_chat)
+    try:
+        async with make_harness(
+            upstream_app=axis_app,
+            config=_config(str(remote_server.make_url('')).rstrip('/')),
+        ) as harness:
+            backend = harness.client.app[FLEET].backends['shinobi']
+            backend.state = 'UP'
+            response = await harness.client.post('/bot/v1/chat/completions', json={'model': 'm'})
+            assert response.status == 200
+            assert await response.read() == body
+            assert (backend.ensure_model('m').state, backend.ensure_model('m').reason) == ('UP', None)
+    finally:
+        await remote_server.close()

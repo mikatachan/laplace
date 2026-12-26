@@ -347,11 +347,12 @@ class RemoteBackend:
                     failure_reason="upstream-5xx", upstream_status=status
                 )
             try:
-                first_chunk, inband_error = await asyncio.wait_for(
-                    _inspect_precommit_response(response, stream)
+                first_chunk, inband_error = (
+                    await _inspect_precommit_response(response, stream)
                     if 200 <= response.status < 300
-                    else _read_passthrough_chunk(response),
-                    timeout=FIRST_BYTE_TIMEOUT_S,
+                    else await asyncio.wait_for(
+                        _read_passthrough_chunk(response), timeout=FIRST_BYTE_TIMEOUT_S
+                    )
                 )
             except (aiohttp.ClientError, asyncio.TimeoutError):
                 response.close()
@@ -411,12 +412,28 @@ def _is_header_safe_token(value: str) -> bool:
 async def _inspect_precommit_response(
     response: aiohttp.ClientResponse, stream: bool
 ) -> tuple[bytes, bool]:
-    if not stream:
-        buffered = bytearray()
-        while len(buffered) < PRECOMMIT_EVENT_LIMIT:
-            chunk = await response.content.read(
-                PRECOMMIT_EVENT_LIMIT - len(buffered)
+    first = await asyncio.wait_for(
+        response.content.read(PRECOMMIT_EVENT_LIMIT), timeout=FIRST_BYTE_TIMEOUT_S
+    )
+    buffered = bytearray(first)
+    deadline = asyncio.get_running_loop().time() + FIRST_BYTE_TIMEOUT_S
+
+    async def read_more() -> bytes | None:
+        try:
+            return await asyncio.wait_for(
+                response.content.read(PRECOMMIT_EVENT_LIMIT - len(buffered)),
+                timeout=max(0, deadline - asyncio.get_running_loop().time()),
             )
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return None
+
+    if not stream:
+        if not first:
+            return b"", False
+        while len(buffered) < PRECOMMIT_EVENT_LIMIT:
+            chunk = await read_more()
+            if chunk is None:
+                return bytes(buffered), False
             if not chunk:
                 body = bytes(buffered)
                 return body, _has_error_from_bytes(body)
@@ -424,17 +441,13 @@ async def _inspect_precommit_response(
         return bytes(buffered), False
 
     content_type = response.headers.get("Content-Type", "").lower()
-    buffered = bytearray()
     scan_pos = 0
     json_depth = 0
     json_started = False
     json_string = False
     json_escape = False
-    while len(buffered) < PRECOMMIT_EVENT_LIMIT:
-        chunk = await response.content.read(PRECOMMIT_EVENT_LIMIT - len(buffered))
-        if not chunk:
-            break
-        buffered.extend(chunk)
+    chunk = first
+    while chunk:
         if "text/event-stream" in content_type:
             # Only the last three bytes can begin a boundary spanning chunks.
             boundary = re.search(
@@ -447,9 +460,8 @@ async def _inspect_precommit_response(
                 return candidate, _has_error_from_bytes(
                     _first_sse_event(candidate)
                 )
-            continue
-        if "json" in content_type:
-            for byte in chunk:
+        elif "json" in content_type:
+            for index, byte in enumerate(chunk):
                 if not json_started:
                     if byte in b" \t\r\n":
                         continue
@@ -473,13 +485,20 @@ async def _inspect_precommit_response(
                     json_depth -= 1
                     if json_depth == 0:
                         candidate = bytes(buffered)
-                        complete, inband_error = _first_json_value(candidate)
+                        end = len(buffered) - len(chunk) + index + 1
+                        complete, inband_error = _first_json_value(candidate[:end])
                         if complete:
                             return candidate, inband_error
                         return candidate, False
-            continue
-        candidate = bytes(buffered)
-        return candidate, _has_error_from_bytes(candidate)
+        else:
+            candidate = bytes(buffered)
+            return candidate, _has_error_from_bytes(candidate)
+        if len(buffered) >= PRECOMMIT_EVENT_LIMIT:
+            break
+        chunk = await read_more()
+        if chunk is None:
+            return bytes(buffered), False
+        buffered.extend(chunk)
     candidate = bytes(buffered)
     if "text/event-stream" in content_type:
         event = _first_sse_event(candidate)
