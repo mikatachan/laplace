@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import tomllib
 from collections.abc import Iterable, Mapping
@@ -62,6 +63,59 @@ class LaplacedConfig:
     # Opt-in: admit cold loads by KV-aware cost against live memory headroom
     # (vm_stat) instead of the static [model_footprint_mb] sum.
     live_memory_admission: bool = False
+    # The measured purge shortfall was 4.57% (36002 MiB pool versus 34358 MiB
+    # freed); 0.05 is the smallest margin that covers it in MiB.
+    file_cache_reclaim_margin: float = 0.05
+    # Opt-in, needs live_memory_admission: when the configured context does
+    # not fit, load at the largest context that does, if it covers the job's
+    # estimated need (prompt + output allowance).
+    fit_context_admission: bool = False
+    # Output allowance when a request sends no max_tokens. No existing setting
+    # covered it; 8192 is a starting value, not a measurement.
+    fit_context_min_output_tokens: int = 8192
+    # Opt-in: a request with no max_tokens may use the model's whole configured window for output (need = configured context). The caller's own max_tokens always wins. Off keeps fit_context_min_output_tokens.
+    fit_context_output_from_window: bool = False
+    unlisted_model_max_context: bool = False
+    # Origins that get fit_context_output_from_window even when the global flag
+    # is off (e.g. ["hermes"]). Empty = only the global flag decides.
+    fit_context_output_from_window_origins: tuple[str, ...] = ()
+    # Opt-in, needs live_memory_admission: once per admission, evict idle
+    # managed models even when their estimated credit is below the shortfall,
+    # then decide again on measured headroom.
+    measured_eviction: bool = False
+    # Opt-in, needs fit_context_admission: when a request's context need costs
+    # more than could ever be freed, serve it at the largest achievable context
+    # instead of queueing until the admit timeout. Also replaces an idle,
+    # smaller resident copy of the same model at once instead of waiting for
+    # the reaper's idle unload.
+    fit_context_best_effort: bool = False
+    # Opt-in, needs live_memory_admission: a request for a model with no
+    # catalog size and no footprint table entry gets an immediate 404 naming
+    # the id when a fresh catalog listing succeeds without it, instead of
+    # queueing as cost-unknown until admit_timeout_s.
+    fail_unknown_model: bool = False
+    # Opt-in: a queued request is woken once per broker state change (a
+    # release, freed memory, an unload exit, an admit), never by another
+    # queued request; the head of the queue re-evaluates every
+    # waiter_backstop_s anyway. Off keeps the old wake, under which two
+    # queued requests of one tier re-evaluate each other in a tight loop.
+    wake_on_state_change: bool = False
+    waiter_backstop_s: float = 5.0
+    # Opt-in: a reaper unload skips a model another reaper unload is already
+    # unloading (two evictions that picked the same idle model run one
+    # `lms unload`, and only one is credited with the freed memory). Off keeps
+    # the old path, which unloads the model a second time.
+    refuse_double_unload: bool = False
+    # Opt-in, needs fit_context_admission: estimate message text by per-word
+    # token costs measured offline instead of one token per byte.
+    fit_context_word_estimate: bool = False
+    # Opt-in: end a queued admission when its client disconnects, so no load
+    # or eviction runs for a caller that is gone.
+    cancel_admission_on_disconnect: bool = False
+    # Opt-in: at startup, claim every model already resident (except
+    # keep_loaded) as managed, so models the previous laplaced process loaded
+    # stay evictable after a restart instead of reading as external tenants.
+    adopt_resident_on_start: bool = False
     max_concurrent: int = 2
     admit_timeout_s: float = 120.0
     fail_open: bool = True
@@ -79,6 +133,8 @@ class LaplacedConfig:
     model_context: Mapping[str, int] = field(default_factory=dict)
     model_footprint_mb: Mapping[str, int] = field(default_factory=dict)
     model_parallel: Mapping[str, int] = field(default_factory=dict)
+    model_kv_bytes_per_token: Mapping[str, int] = field(default_factory=dict)
+    model_runtime_overhead: Mapping[str, float] = field(default_factory=dict)
     backends: Mapping[str, RemoteBackendConfig] = field(default_factory=dict)
     placement: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     inflight: InflightConfig = field(default_factory=InflightConfig)
@@ -113,6 +169,7 @@ class LaplacedConfig:
             set(self.model_context)
             | set(self.model_footprint_mb)
             | set(self.model_parallel)
+            | set(self.model_kv_bytes_per_token)
         )
         if model_id in configured:
             return model_id
@@ -166,6 +223,48 @@ class LaplacedConfig:
             raw["live_memory_admission"], bool
         ):
             raise ValueError("laplaced config: live_memory_admission must be a boolean")
+        for flag in (
+            "fit_context_admission",
+            "fit_context_output_from_window",
+            "unlisted_model_max_context",
+            "measured_eviction",
+            "fit_context_best_effort",
+            "fail_unknown_model",
+            "wake_on_state_change",
+            "refuse_double_unload",
+            "fit_context_word_estimate",
+            "adopt_resident_on_start",
+            "cancel_admission_on_disconnect",
+        ):
+            if flag in raw and not isinstance(raw[flag], bool):
+                raise ValueError(f"laplaced config: {flag} must be a boolean")
+        min_output = raw.get("fit_context_min_output_tokens", 8192)
+        if isinstance(min_output, bool) or not isinstance(min_output, int) or min_output <= 0:
+            raise ValueError(
+                "laplaced config: fit_context_min_output_tokens must be a positive integer"
+            )
+        if raw.get("fail_unknown_model") and not raw.get("live_memory_admission"):
+            log.warning(
+                "laplaced config: fail_unknown_model needs live_memory_admission; "
+                "it has no effect without it"
+            )
+        backstop = raw.get("waiter_backstop_s", 5.0)
+        if (
+            isinstance(backstop, bool)
+            or not isinstance(backstop, (int, float))
+            or not math.isfinite(backstop)
+            or backstop <= 0
+        ):
+            raise ValueError("laplaced config: waiter_backstop_s must be a positive number")
+        margin = raw.get("file_cache_reclaim_margin", 0.05)
+        if (
+            isinstance(margin, bool)
+            or not isinstance(margin, (int, float))
+            or not 0 <= margin <= 1
+        ):
+            raise ValueError(
+                "laplaced config: file_cache_reclaim_margin must be between 0 and 1"
+            )
 
         origins = dict(raw.pop("origins", None) or dict(_DEFAULT_ORIGINS))
         caller_verifiers = _coerce_string_map(
@@ -178,6 +277,12 @@ class LaplacedConfig:
         model_parallel = _coerce_int_map(
             raw.pop("model_parallel", None), "model_parallel"
         )
+        model_kv_bytes_per_token = _coerce_int_map(
+            raw.pop("model_kv_bytes_per_token", None), "model_kv_bytes_per_token"
+        )
+        model_runtime_overhead = _coerce_fraction_map(
+            raw.pop("model_runtime_overhead", None), "model_runtime_overhead"
+        )
         backends = _coerce_backends(raw.pop("backends", None))
         placement = _coerce_placement(raw.pop("placement", None), backends)
         inflight = _coerce_inflight(raw.pop("inflight", None))
@@ -186,6 +291,12 @@ class LaplacedConfig:
                 raise ValueError(
                     f"laplaced config: [model_parallel] value for {model_id!r} "
                     f"must be positive, got {parallel!r}"
+                )
+        for model_id, value in model_kv_bytes_per_token.items():
+            if value <= 0:
+                raise ValueError(
+                    f"laplaced config: [model_kv_bytes_per_token] value for {model_id!r} "
+                    f"must be positive, got {value!r}"
                 )
 
         for origin, tier in origins.items():
@@ -206,6 +317,16 @@ class LaplacedConfig:
         kwargs = {key: value for key, value in raw.items() if key in known}
         if "keep_loaded" in kwargs and kwargs["keep_loaded"] is not None:
             kwargs["keep_loaded"] = tuple(kwargs["keep_loaded"])
+        if "fit_context_output_from_window_origins" in kwargs:
+            names = kwargs["fit_context_output_from_window_origins"]
+            if not isinstance(names, (list, tuple)) or not all(
+                isinstance(n, str) and n for n in names
+            ):
+                raise ValueError(
+                    "laplaced config: fit_context_output_from_window_origins "
+                    "must be a list of non-empty strings"
+                )
+            kwargs["fit_context_output_from_window_origins"] = tuple(names)
         if "upstream_auth_command" in kwargs:
             command = kwargs["upstream_auth_command"]
             if (
@@ -223,6 +344,8 @@ class LaplacedConfig:
             model_context=model_context,
             model_footprint_mb=model_footprint_mb,
             model_parallel=model_parallel,
+            model_kv_bytes_per_token=model_kv_bytes_per_token,
+            model_runtime_overhead=model_runtime_overhead,
             backends=backends,
             placement=placement,
             inflight=inflight,
@@ -239,7 +362,7 @@ class LaplacedConfig:
 
 
 def _coerce_int_map(value: Mapping | None, label: str) -> dict[str, int]:
-    if not value:
+    if value is None:
         return {}
     if not isinstance(value, Mapping):
         raise ValueError(f"laplaced config: [{label}] must be a table")
@@ -250,6 +373,26 @@ def _coerce_int_map(value: Mapping | None, label: str) -> dict[str, int]:
                 f"laplaced config: [{label}] value for {key!r} must be an integer, got {raw!r}"
             )
         result[str(key)] = raw
+    return result
+
+
+def _coerce_fraction_map(value: Mapping | None, label: str) -> dict[str, float]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError(f"laplaced config: [{label}] must be a table")
+    result: dict[str, float] = {}
+    for key, raw in value.items():
+        if (
+            isinstance(raw, bool)
+            or not isinstance(raw, (int, float))
+            or not 0 <= raw <= 1
+        ):
+            raise ValueError(
+                f"laplaced config: [{label}] value for {key!r} "
+                f"must be a number between 0 and 1, got {raw!r}"
+            )
+        result[str(key)] = float(raw)
     return result
 
 

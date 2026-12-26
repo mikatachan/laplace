@@ -26,8 +26,12 @@ class Reaper:
         *,
         delay_seconds: float = 300.0,
         keep_loaded: set[str] | None = None,
+        refuse_double_unload: bool = False,
     ):
         self.adapter = adapter
+        # Opt-in (card 3663f194): a reaper unload skips a base that another
+        # reaper unload is already unloading, instead of unloading it again.
+        self._refuse_double_unload = refuse_double_unload
         self._delay = delay_seconds
         self._keep_loaded = frozenset(keep_loaded or set())
         self._last_used: dict[str, float] = {}
@@ -45,6 +49,9 @@ class Reaper:
         self._broker = None
         self._ext_idle_sweeps: dict[str, int] = {}
         self._ext_last_used_seen: dict[str, float] = {}
+        # Models adopted at startup that laplaced has not yet served itself. An
+        # outside client may own them, so each unload rechecks live activity.
+        self._adopted: set[str] = set()
 
     def set_broker(self, broker) -> None:
         self._broker = broker
@@ -61,6 +68,8 @@ class Reaper:
         if not model_id:
             return
         resolved = self._resolve_acquire_model_id(model_id)
+        self._clear_adopted(model_id)
+        self._clear_adopted(resolved)
         self._track_base_instance(resolved)
         self._mark_managed(resolved)
         self._mark_managed(model_id)
@@ -146,7 +155,14 @@ class Reaper:
         while self._unloading.get(base_id, 0) > 0:
             await self._unload_done[base_id].wait()
 
-    async def _unload(self, model_id: str, *, reason: str) -> bool:
+    async def _unload(
+        self,
+        model_id: str,
+        *,
+        reason: str,
+        claimed: bool = False,
+        from_snapshot: bool = False,
+    ) -> bool:
         """Unload ``model_id`` unless an admission has claimed it since selection.
 
         Callers pick victims from a list built before earlier awaits, so the
@@ -158,6 +174,16 @@ class Reaper:
         Busy means any request in flight for the model's base, because which
         instance serves a request is not known exactly (see
         _resolve_acquire_model_id).
+
+        With refuse_double_unload, a base another reaper unload already holds
+        is skipped: two evictions that picked the same victim from their own
+        snapshots run one unload, and only that one is credited. The check and
+        the claim have no await between them. ``claimed``: the caller already
+        holds this base's unloading mark (unload_for_replace), and with the
+        flag on no other unload can take it while it is held.
+        ``from_snapshot``: the victim id comes from a list_loaded() snapshot
+        taken before earlier awaits; with the flag on, residency is re-checked
+        after the claim, for a victim whose earlier unload already finished.
         """
         base_id = self.adapter.base_id(model_id)
         if self._is_loading(model_id) or self._base_in_flight(model_id):
@@ -167,22 +193,65 @@ class Reaper:
                 reason,
             )
             return False
-        self._unloading[base_id] = self._unloading.get(base_id, 0) + 1
-        done = self._unload_done.setdefault(base_id, asyncio.Event())
+        if (
+            self._refuse_double_unload
+            and not claimed
+            and self._unloading.get(base_id, 0) > 0
+        ):
+            log.info(
+                "laplace.reaper: skip unload of %s (%s): already unloading",
+                model_id,
+                reason,
+            )
+            return False
+        done = self._claim_unloading(base_id)
         try:
+            if (
+                self._refuse_double_unload
+                and from_snapshot
+                and not await self._still_listed(model_id)
+            ):
+                # Victim picked from a snapshot taken before another unload of
+                # it finished. The mark is held across the probe, so a
+                # concurrent unload is still refused while it runs.
+                log.info(
+                    "laplace.reaper: skip unload of %s (%s): no longer resident",
+                    model_id,
+                    reason,
+                )
+                return False
             return await self.adapter.force_unload(model_id, reason=reason)
         finally:
-            remaining = self._unloading.get(base_id, 0) - 1
-            if remaining > 0:
-                self._unloading[base_id] = remaining
-            else:
-                self._unloading.pop(base_id, None)
-                self._unload_done.pop(base_id, None)
-                done.set()
-                wake = getattr(self._broker, "wake_waiter", None)
-                if wake is not None:
-                    # Wake an admission the broker queued behind this unload.
-                    wake()
+            self._release_unloading(base_id, done)
+
+    async def _still_listed(self, model_id: str) -> bool:
+        """Fresh list_loaded() check for a victim taken from a listing.
+
+        The id must be listed exactly, as it was in the caller's snapshot. An
+        empty listing is also what a failed `lms ps` returns, so it reads as
+        unknown and the unload goes ahead, as without the check.
+        """
+        entries = await self.adapter.list_loaded()
+        if not entries:
+            return True
+        return any(entry.id == model_id for entry in entries)
+
+    def _claim_unloading(self, base_id: str) -> asyncio.Event:
+        self._unloading[base_id] = self._unloading.get(base_id, 0) + 1
+        return self._unload_done.setdefault(base_id, asyncio.Event())
+
+    def _release_unloading(self, base_id: str, done: asyncio.Event) -> None:
+        remaining = self._unloading.get(base_id, 0) - 1
+        if remaining > 0:
+            self._unloading[base_id] = remaining
+        else:
+            self._unloading.pop(base_id, None)
+            self._unload_done.pop(base_id, None)
+            done.set()
+            wake = getattr(self._broker, "wake_waiter", None)
+            if wake is not None:
+                # Wake an admission the broker queued behind this unload.
+                wake()
 
     @property
     def pending_unloads(self) -> list[str]:
@@ -210,6 +279,109 @@ class Reaper:
         """
         self._mark_managed(model_id)
         self._last_used[model_id] = time.monotonic()
+
+    def adopt_resident(self, entries: list[LoadedModel]) -> list[str]:
+        """Claim models already resident at startup as daemon-managed.
+
+        Managed state lives only in memory, so after a restart every model the
+        previous process loaded reads as external: never an eviction victim,
+        unloaded only by the external-idle sweep (TTL plus sustained sweeps).
+        Adopting them makes idle ones evictable again. Trade-off: a model that
+        a client outside laplaced loaded is adopted too, and then follows the
+        managed-idle TTL instead of the runtime's lastUsedTime.
+        """
+        adopted: list[str] = []
+        for entry in entries:
+            if not entry.id or self._is_keep_loaded(entry.id):
+                continue
+            self.mark_managed(entry.id)
+            self._adopted.add(entry.id)
+            adopted.append(entry.id)
+        return adopted
+
+    def _is_adopted(self, model_id: str) -> bool:
+        if not model_id:
+            return False
+        return model_id in self._adopted or self.adapter.base_id(model_id) in self._adopted
+
+    def _clear_adopted(self, model_id: str) -> None:
+        """laplaced is serving this model itself: it is no longer only adopted."""
+        if not model_id:
+            return
+        base_id = self.adapter.base_id(model_id)
+        for adopted in [m for m in self._adopted if self.adapter.base_id(m) == base_id]:
+            self._adopted.discard(adopted)
+
+    async def _adopted_unload_blocked(
+        self, model_id: str, seen: LoadedModel | None
+    ) -> str | None:
+        """Fresh runtime check before unloading an adopted model.
+
+        Same guard as the external-idle path: the model must still be resident,
+        idle, with a known empty queue, and its lastUsedTime must not have
+        advanced past ``seen`` (the snapshot it was selected from). Returns the
+        reason to skip, or None. Narrows, but cannot close, the window in which
+        an outside client starts work before ``lms unload`` runs.
+        """
+        fresh = next(
+            (entry for entry in await self.adapter.list_loaded() if entry.id == model_id),
+            None,
+        )
+        if fresh is None:
+            return "no longer resident"
+        status = self._entry_status(fresh)
+        if status != "idle":
+            return f"status={status or 'unknown'}"
+        queued = self._entry_queued(fresh)
+        if queued is None or queued > 0:
+            return f"queued={queued if queued is not None else 'unknown'}"
+        fresh_last = self._entry_last_used_ms(fresh)
+        seen_last = self._entry_last_used_ms(seen) if seen is not None else None
+        if fresh_last is not None and seen_last is not None and fresh_last > seen_last:
+            return "lastUsedTime advanced"
+        return None
+
+    async def _adopted_guard_allows(
+        self, model_id: str, seen: LoadedModel | None, reason: str
+    ) -> bool:
+        """True when ``model_id`` is not adopted, or its fresh check passes."""
+        if not self._is_adopted(model_id):
+            return True
+        blocked = await self._adopted_unload_blocked(model_id, seen)
+        if blocked is None:
+            return True
+        log.info(
+            "laplace.reaper: skip unload of adopted %s (%s): %s",
+            model_id,
+            reason,
+            blocked,
+        )
+        return False
+
+    async def unload_for_replace(self, model_id: str) -> bool:
+        """Unload an idle resident copy so it can be reloaded at a larger context.
+
+        Same claim checks as any reaper unload (_unload), plus the adopted-model
+        live recheck. The base is marked unloading before the recheck awaits, so
+        a concurrent admission that chose the same copy skips it here and queues
+        behind this unload (is_unloading) instead of unloading it a second time.
+        """
+        reason = "broker:replace-smaller-context"
+        base_id = self.adapter.base_id(model_id)
+        if self._unloading.get(base_id, 0) > 0:
+            log.info(
+                "laplace.reaper: skip unload of %s (%s): already unloading",
+                model_id,
+                reason,
+            )
+            return False
+        done = self._claim_unloading(base_id)
+        try:
+            if not await self._adopted_guard_allows(model_id, None, reason):
+                return False
+            return await self._unload(model_id, reason=reason, claimed=True)
+        finally:
+            self._release_unloading(base_id, done)
 
     def is_managed(self, model_id: str) -> bool:
         if not model_id:
@@ -277,7 +449,9 @@ class Reaper:
                     continue
                 if model_id in active:
                     continue
-                unloaded = await self._unload(model_id, reason="reaper:duplicate")
+                unloaded = await self._unload(
+                    model_id, reason="reaper:duplicate", from_snapshot=True
+                )
                 if unloaded:
                     reaped.append(model_id)
         return reaped
@@ -419,7 +593,13 @@ class Reaper:
             size_bytes = self._loaded_size_bytes.get(model_id) or self._loaded_size_bytes.get(
                 self.adapter.base_id(model_id)
             )
-            unloaded = await self._unload(model_id, reason="reaper:managed-idle-sweep")
+            if not await self._adopted_guard_allows(
+                model_id, entry_by_id.get(model_id), "reaper:managed-idle-sweep"
+            ):
+                continue
+            unloaded = await self._unload(
+                model_id, reason="reaper:managed-idle-sweep", from_snapshot=True
+            )
             if not unloaded:
                 continue
             unloaded_count += 1
@@ -455,7 +635,9 @@ class Reaper:
             size_bytes = self._loaded_size_bytes.get(model_id) or self._loaded_size_bytes.get(
                 self.adapter.base_id(model_id)
             )
-            unloaded = await self._unload(model_id, reason="reaper:external-idle-sweep")
+            unloaded = await self._unload(
+                model_id, reason="reaper:external-idle-sweep", from_snapshot=True
+            )
             self._ext_idle_sweeps.pop(model_id, None)
             self._ext_last_used_seen.pop(model_id, None)
             if not unloaded:
@@ -492,6 +674,7 @@ class Reaper:
             return False
         self._cache_loaded_entries(entries)
         resident = [entry.id for entry in entries if entry.id]
+        seen_by_id = {entry.id: entry for entry in entries if entry.id}
         baseline = await headroom_mb() if headroom_mb is not None else None
         # Live path: never evict a model the runtime reports as active.
         busy = {
@@ -510,7 +693,13 @@ class Reaper:
             size_bytes = self._loaded_size_bytes.get(victim) or self._loaded_size_bytes.get(
                 self.adapter.base_id(victim)
             )
-            unloaded = await self._unload(victim, reason="reaper:request-free")
+            if not await self._adopted_guard_allows(
+                victim, seen_by_id.get(victim), "reaper:request-free"
+            ):
+                continue
+            unloaded = await self._unload(
+                victim, reason="reaper:request-free", from_snapshot=True
+            )
             if not unloaded:
                 continue
             now = await headroom_mb() if baseline is not None else None

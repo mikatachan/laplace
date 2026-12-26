@@ -9,9 +9,11 @@ import logging
 import math
 import os
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 
-from laplace.adapter import LoadCost, LoadedModel, ModelLoadError
+from laplace.adapter import LoadCost, LoadedModel, LoadGuardActive, ModelLoadError
+from laplace.model_ids import resolve_model_table
 
 log = logging.getLogger(__name__)
 
@@ -30,7 +32,10 @@ _FALLBACK_KV_BYTES_PER_TOKEN = 256 * 1024
 # then applies its own default, which laplace cannot read.
 _FALLBACK_PARALLEL = 4
 # Runtime buffers beyond weights and KV, as a fraction of weights.
+# [model_runtime_overhead] replaces it per model.
 _RUNTIME_OVERHEAD = 0.10
+# Retry missing or unavailable catalog entries soon after a download or recovery.
+_CATALOG_NEGATIVE_TTL_S = 5.0
 
 
 @dataclass
@@ -55,17 +60,32 @@ class LMStudioAdapter:
         load_grace_s: float = 90.0,
         parallel_overrides: dict[str, int] | None = None,
         models_dir: str | None = None,
+        kv_bytes_per_token_overrides: dict[str, int] | None = None,
+        runtime_overhead_overrides: dict[str, float] | None = None,
     ):
         self._explicit_cli = lms_cli
         self._lms_cli = self._expand_home(lms_cli or _DEFAULT_LMS_CLI)
         self._unload_verify_delay_s = unload_verify_delay_s
         self._load_timeout_s = load_timeout_s
         self._load_grace_s = load_grace_s
+        self._footprint_raw = footprint_overrides or {}
+        self._parallel_raw = parallel_overrides or {}
+        self._kv_raw = kv_bytes_per_token_overrides or {}
         self._footprint_overrides = self._normalize_overrides(footprint_overrides)
         self._parallel_overrides = self._normalize_overrides(parallel_overrides)
+        self._kv_bytes_per_token_overrides = self._normalize_overrides(kv_bytes_per_token_overrides)
+        self._runtime_overhead_overrides = {
+            key: float(value) for key, value in (runtime_overhead_overrides or {}).items()
+        }
         self._footprint_cache: dict[str, int | None] = {}
         self._models_dir = self._expand_home(models_dir or _DEFAULT_MODELS_DIR)
         self._catalog_entries: dict[str, dict] = {}
+        self._catalog_negative: dict[str, float] = {}
+        self._catalog_inflight: dict[str, asyncio.Task] = {}
+        self.warm_catalog = False
+        self._request_catalog: ContextVar[dict[str, dict | None] | None] = ContextVar(
+            "lmstudio_request_catalog", default=None
+        )
         self._kv_specs_cache: dict[str, list[tuple[int, int | None]] | None] = {}
         # Serialize mutations; resident admissions never wait for this lock.
         self._load_lock = asyncio.Lock()
@@ -126,6 +146,11 @@ class LMStudioAdapter:
         override = self._footprint_overrides.get(self.base_id(model_id))
         if override is not None:
             return override
+        if self._footprint_raw:
+            entry = await self._catalog_entry(model_id)
+            override = resolve_model_table(self._footprint_raw, model_id, entry)
+            if override is not None:
+                return override
         if model_id in self._footprint_cache:
             return self._footprint_cache[model_id]
 
@@ -196,10 +221,14 @@ class LMStudioAdapter:
         else:
             override = self._footprint_overrides.get(base)
             if override is None:
+                override = resolve_model_table(self._footprint_raw, model_id, entry)
+            if override is None:
                 return None
             weights_mb = override
             estimate.append("weights=footprint-table")
         parallel = self._parallel_overrides.get(base)
+        if parallel is None:
+            parallel = resolve_model_table(self._parallel_raw, model_id, entry)
         if parallel is None:
             parallel = _FALLBACK_PARALLEL
             estimate.append(f"parallel=unconfigured({parallel})")
@@ -209,36 +238,122 @@ class LMStudioAdapter:
         else:
             specs = await self._kv_specs(base, entry)
             if specs is None:
-                per_sequence = _FALLBACK_KV_BYTES_PER_TOKEN * context_length
-                estimate.append("kv=no-architecture")
+                kv_override = self._kv_bytes_per_token_overrides.get(base)
+                if kv_override is None:
+                    kv_override = resolve_model_table(self._kv_raw, model_id, entry)
+                if kv_override is None:
+                    per_sequence = _FALLBACK_KV_BYTES_PER_TOKEN * context_length
+                    estimate.append("kv=no-architecture")
+                else:
+                    per_sequence = kv_override * context_length
+                    estimate.append("kv=bytes-per-token-override")
             else:
                 per_sequence = kv_cache_bytes(specs, context_length)
             kv_mb = math.ceil(per_sequence * parallel / _MIB)
         return LoadCost(
             weights_mb=weights_mb,
             kv_mb=kv_mb,
-            overhead_mb=math.ceil(weights_mb * _RUNTIME_OVERHEAD),
+            overhead_mb=math.ceil(weights_mb * self._runtime_overhead(model_id, entry)),
             context_length=context_length,
             parallel=parallel,
             estimate=tuple(estimate),
         )
 
+    def _runtime_overhead(self, model_id: str, entry: dict | None) -> float:
+        """Exact id, then base id, then the bare name after the last ``/``.
+
+        The request id is tried first, then the resolved catalog entry's
+        ``modelKey`` and ``identifier``, so every id of one model matches.
+        """
+        value = resolve_model_table(self._runtime_overhead_overrides, model_id, entry)
+        return _RUNTIME_OVERHEAD if value is None else value
+
     async def _catalog_entry(self, model_id: str) -> dict | None:
         base = self.base_id(model_id)
         if base in self._catalog_entries:
             return self._catalog_entries[base]
+        request_cache = self._request_catalog.get()
+        if request_cache is not None and base in request_cache:
+            return request_cache[base]
+        if self._catalog_negative.get(base, 0) > time.monotonic():
+            return None
+        task = self._catalog_inflight.get(base)
+        if task is None:
+            task = asyncio.create_task(self._fetch_catalog_entry(base))
+            self._catalog_inflight[base] = task
+        entry = await asyncio.shield(task)
+        if request_cache is not None:
+            request_cache[base] = entry
+        return entry
+
+    async def _fetch_catalog_entry(self, base: str) -> dict | None:
         try:
             rc, out, err = await self._run(["ls", "--json"], timeout=30.0)
             entries = json.loads(out or "[]") if rc == 0 else []
+            if isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, dict) and self._matches(entry, base):
+                        self._catalog_entries[base] = entry
+                        self._catalog_negative.pop(base, None)
+                        return entry
         except Exception as exc:  # noqa: BLE001
-            log.warning("lmstudio: catalog lookup failed for %s: %s", model_id, exc)
-            return None
-        if not isinstance(entries, list):
-            return None
+            log.warning("lmstudio: catalog lookup failed for %s: %s", base, exc)
+        finally:
+            self._catalog_inflight.pop(base, None)
+        self._catalog_negative[base] = time.monotonic() + _CATALOG_NEGATIVE_TTL_S
+        return None
+
+    async def catalog_status(self, model_id: str) -> str:
+        """``absent``, ``present`` or ``unknown`` from a fresh ``lms ls --json``.
+
+        Bypasses the negative cache. ``absent`` needs a successful, non-empty
+        listing in which every element is a catalog entry (a dict with a
+        string ``modelKey``) and none matches ``model_id``. A failed, empty or
+        malformed listing is ``unknown``. A found entry is cached like
+        ``_catalog_entry`` caches it.
+        """
+        base = self.base_id(model_id)
+        try:
+            rc, out, err = await self._run(["ls", "--json"], timeout=30.0)
+            if rc != 0:
+                log.warning(
+                    "lmstudio: catalog listing for %s failed rc=%s: %s",
+                    base, rc, (err or out or "").strip()[:200],
+                )
+                return "unknown"
+            entries = json.loads(out or "[]")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("lmstudio: catalog listing failed for %s: %s", base, exc)
+            return "unknown"
+        if (
+            not isinstance(entries, list)
+            or not entries
+            or any(
+                not isinstance(entry, dict) or not isinstance(entry.get("modelKey"), str)
+                for entry in entries
+            )
+        ):
+            return "unknown"
         for entry in entries:
-            if isinstance(entry, dict) and self._matches(entry, base):
+            if self._matches(entry, base):
                 self._catalog_entries[base] = entry
-                return entry
+                self._catalog_negative.pop(base, None)
+                return "present"
+        return "absent"
+
+    async def max_context_length(self, model_id: str) -> int | None:
+        entry = await self._catalog_entry(model_id)
+        if entry is None:
+            return None
+        value = entry.get("maxContextLength")
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+        if isinstance(value, str) and value.isascii() and value.isdigit():
+            try:
+                parsed = int(value)
+            except ValueError:
+                return None
+            return parsed if parsed > 0 else None
         return None
 
     async def _variant_dir(self, entry: dict) -> str | None:
@@ -343,6 +458,9 @@ class LMStudioAdapter:
             try:
                 load_args = ["load", model_id, "--context-length", str(context_length)]
                 parallel = self._parallel_overrides.get(base)
+                if parallel is None and self._parallel_raw:
+                    entry = await self._catalog_entry(model_id)
+                    parallel = resolve_model_table(self._parallel_raw, model_id, entry)
                 if parallel is not None:
                     load_args.extend(["--parallel", str(parallel)])
                 load_args.append("-y")
@@ -411,11 +529,13 @@ class LMStudioAdapter:
             if base != requested_base and pending.reason != "timeout":
                 continue
             deadline = pending.started_at + pending.window_s
-            if time.monotonic() < deadline:
-                raise ModelLoadError(
+            now = time.monotonic()
+            if now < deadline:
+                raise LoadGuardActive(
                     f"lmstudio load outcome unresolved for requested {base}; "
                     f"cold loads blocked during {pending.reason} window "
-                    f"({pending.window_s:g}s)"
+                    f"({pending.window_s:g}s)",
+                    retry_after_s=deadline - now,
                 )
             # A known other catalog model is not evidence of a fuzzy result.
             # Unknown new identities cannot safely be attributed or ignored.
@@ -532,7 +652,7 @@ class LMStudioAdapter:
         Returns True when the catalog was reachable (validation ran, including
         the no-op for an empty id set) and False when it was unavailable.
         """
-        if not model_ids:
+        if not model_ids and not self.warm_catalog:
             return True
         try:
             keys = await self._catalog_keys()
@@ -548,6 +668,12 @@ class LMStudioAdapter:
         return True
 
     async def _catalog_keys(self) -> set[str]:
+        """Index each matching field in catalog order, like _catalog_entry's scan.
+
+        _matches compares base_id for each string field. Indexing those same
+        values with setdefault therefore retains the first matching entry,
+        including when fields from different entries collide.
+        """
         try:
             rc, out, err = await self._run(["ls", "--json"], timeout=30.0)
             if rc != 0:
@@ -558,6 +684,12 @@ class LMStudioAdapter:
                 for entry in entries
             ):
                 raise ValueError("expected a catalog array with exact modelKey values")
+            if self.warm_catalog:
+                for entry in entries:
+                    for key in ("identifier", "modelKey", "path"):
+                        value = entry.get(key)
+                        if isinstance(value, str):
+                            self._catalog_entries.setdefault(self.base_id(value), entry)
             return {entry["modelKey"] for entry in entries}
         except Exception as exc:
             raise ModelLoadError(f"lmstudio cannot validate catalog keys: {exc}") from exc
