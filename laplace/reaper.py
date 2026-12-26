@@ -295,9 +295,11 @@ class Reaper:
         shutdown may still finish in LM Studio after that snapshot. Such a
         model is never adopted: it stays external, not evictable for
         admission, and leaves only through the external-idle sweep. Cost: a
-        request needing that memory waits, and if the runtime reports no
-        lastUsedTime the sweep never meets its streak, so the model stays
-        until the next restart. Pinned by tests/test_late_load_race.py.
+        request needing that memory waits. It stays external unless a request
+        for that model is admitted (first touch marks it managed) or
+        reap_duplicates removes it as an idle duplicate. If the runtime
+        reports no lastUsedTime, the external-idle sweep never reaps it.
+        Pinned by tests/test_late_load_race.py.
         """
         adopted: list[str] = []
         for entry in entries:

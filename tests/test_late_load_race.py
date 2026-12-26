@@ -41,6 +41,8 @@ async def test_load_finishing_after_startup_snapshot_stays_external():
         assert not reaper.is_managed(model_id)
         assert not reaper._is_adopted(model_id)
         assert reaper._is_external(model_id)
+    # ...so admission cannot evict them to make room.
+    assert reaper.evictable_models([LATE, CONTROL, NO_TS]) == []
 
     # Telemetry for the late load is indistinguishable from a genuine external
     # load: reaped only once the idle streak is met, not before.
@@ -56,3 +58,15 @@ async def test_load_finishing_after_startup_snapshot_stays_external():
     assert NO_TS in adapter.loaded
     assert NO_TS not in adapter.force_unload_calls
     assert reaper._ext_idle_sweeps[NO_TS] == 0
+
+
+@pytest.mark.asyncio
+async def test_admitted_request_for_late_model_marks_it_managed():
+    adapter = FakeAdapter()
+    reaper = Reaper(adapter, delay_seconds=300.0)
+    reaper.adopt_resident(await adapter.list_loaded())
+    adapter.loaded[LATE] = _resident(LATE, last_used_ms=None)
+    assert reaper.evictable_models([LATE]) == []
+    reaper.mark_managed(LATE)  # what govern() does on first touch (admission.py:138-140)
+    assert reaper.is_managed(LATE)
+    assert reaper.evictable_models([LATE]) == [LATE]

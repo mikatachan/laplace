@@ -520,9 +520,11 @@ startup snapshot. On restart the old laplaced cancels an in-flight load after
 the shutdown timeout, and LM Studio may still finish it. A load that lands
 after the snapshot is not adopted: it stays external, is not offered for
 eviction, and leaves only through the external-idle sweep (300 s idle by
-`lastUsedTime`, two sweeps). A request needing that memory waits meanwhile. If
-the runtime reports no `lastUsedTime`, the sweep never meets its streak and
-the model stays until the next restart. `tests/test_late_load_race.py` pins this.
+`lastUsedTime`, two sweeps). A request needing that memory waits meanwhile. It
+stays external unless a request for that model is admitted (which marks it
+managed) or duplicate reaping removes it as an idle duplicate. If the runtime
+reports no `lastUsedTime`, the external-idle sweep never reaps it.
+`tests/test_late_load_race.py` pins this.
 
 ## Prior art / where Laplace fits
 
